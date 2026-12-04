@@ -327,7 +327,7 @@ const status = $("status");
 function setStatus(msg) { status.textContent = msg; }
 function syncImageRow() { for (const el of document.querySelectorAll(".img-only")) el.hidden = state.mode !== "image"; }
 function idleStatus() {
-  syncImageRow();
+  syncImageRow(); syncSelects();
   const spec = FONTS.find((f) => f.id === state.font);
   if (state.mode === "image" && !state.image) return setStatus("choose an image (or drop one here)");
   setStatus(`${spec.note} · click text to reshuffle`);
@@ -340,6 +340,70 @@ $("mode").value = state.mode;
 $("res").value = state.res;
 const showRes = () => { $("resv").textContent = Math.round(sizeFromRes(state.res)) + "px"; };
 showRes();
+
+// Own dropdown instead of the browser's, so it looks the same everywhere. The hidden <select>
+// stays the source of truth: code reads and sets its value and listens for "change".
+// A pick is a real click, so on iOS the file picker may open from it.
+function customSelect(sel) {
+  const wrap = document.createElement("div"), btn = document.createElement("button"), list = document.createElement("ul");
+  wrap.className = "sel"; sel.before(wrap); wrap.append(sel, btn, list);
+  sel.hidden = true; sel.tabIndex = -1;
+  btn.type = "button"; btn.className = "sel-btn"; btn.id = sel.id + "-btn";
+  btn.setAttribute("aria-haspopup", "listbox"); btn.setAttribute("aria-expanded", "false");
+  const text = btn.appendChild(document.createElement("span"));
+  const label = document.querySelector(`label[for="${sel.id}"]`);
+  if (label) label.htmlFor = btn.id;
+  list.className = "sel-list"; list.hidden = true; list.id = sel.id + "-list";
+  list.setAttribute("role", "listbox"); btn.setAttribute("aria-controls", list.id);
+  const items = [...sel.options].map((o, i) => {
+    const li = list.appendChild(document.createElement("li"));
+    li.textContent = o.text; li.id = `${sel.id}-o${i}`; li.setAttribute("role", "option");
+    li.addEventListener("pointermove", () => setActive(i));
+    li.addEventListener("click", () => pick(i));
+    return li;
+  });
+  let active = 0;
+  function setActive(i) {
+    active = (i + items.length) % items.length;
+    items.forEach((li, j) => li.classList.toggle("active", j === active));
+    btn.setAttribute("aria-activedescendant", items[active].id);
+    items[active].scrollIntoView({ block: "nearest" });
+  }
+  const isOpen = () => !list.hidden;
+  function open() { list.hidden = false; btn.setAttribute("aria-expanded", "true"); setActive(sel.selectedIndex); }
+  function close() { list.hidden = true; btn.setAttribute("aria-expanded", "false"); btn.removeAttribute("aria-activedescendant"); }
+  function pick(i) {
+    close(); btn.focus();
+    sel.selectedIndex = i; sync();
+    sel.dispatchEvent(new Event("change")); // also on a re-pick, so "image…" asks again
+  }
+  function sync() {
+    text.textContent = sel.options[sel.selectedIndex]?.text ?? "";
+    items.forEach((li, j) => li.setAttribute("aria-selected", String(j === sel.selectedIndex)));
+  }
+  btn.addEventListener("click", () => (isOpen() ? close() : open()));
+  btn.addEventListener("keydown", (e) => {
+    const k = e.key;
+    if (!isOpen()) {
+      if (["ArrowDown", "ArrowUp", "Enter", " "].includes(k)) { e.preventDefault(); open(); }
+      return;
+    }
+    if (k === "ArrowDown") setActive(active + 1);
+    else if (k === "ArrowUp") setActive(active - 1);
+    else if (k === "Home") setActive(0);
+    else if (k === "End") setActive(items.length - 1);
+    else if (k === "Enter" || k === " ") pick(active);
+    else if (k === "Escape") close();
+    else if (k === "Tab") { close(); return; }
+    else return;
+    e.preventDefault();
+  });
+  document.addEventListener("pointerdown", (e) => { if (isOpen() && !wrap.contains(e.target)) close(); });
+  sync();
+  return sync;
+}
+const selects = [customSelect(fontSel), customSelect($("mode"))];
+function syncSelects() { for (const f of selects) f(); }
 
 async function selectFont(id) {
   state.font = id; store.set("font", id);
