@@ -219,6 +219,8 @@ function makeField(mode, W, H) {
       const d = Math.hypot((x - W / 2) / (W / 2), (y - H / 2) / (H / 2)) / Math.SQRT2;
       return 1000 * (1 - smooth(d));
     };
+    case "white": return () => 0; // debug: everything at the lightest weight
+    case "black": return () => 1000; // debug: everything at the heaviest weight
     case "image": return state.image ? imageField(state.image, W, H) : (x, y) => 1000 * smooth((x / W + y / H) / 2);
   }
 }
@@ -246,7 +248,7 @@ if (params.has("font")) state.font = params.get("font");
 if (params.has("mode")) state.mode = params.get("mode");
 if (params.has("res")) state.res = +params.get("res");
 if (!FONTS.some((f) => f.id === state.font)) state.font = FONTS[0].id;
-if (!["gradient", "noise", "steps", "radial", "image"].includes(state.mode)) state.mode = "gradient";
+if (!["gradient", "noise", "steps", "radial", "image", "white", "black"].includes(state.mode)) state.mode = "gradient";
 if (state.mode === "image") state.mode = "gradient";
 
 const LEADING = +(new URLSearchParams(location.search).get("lh") || 1.4);
@@ -327,7 +329,8 @@ function syncImageRow() { for (const el of document.querySelectorAll(".img-only"
 function idleStatus() {
   syncImageRow();
   const spec = FONTS.find((f) => f.id === state.font);
-  setStatus(`${spec.note} · click text to reshuffle${state.mode === "image" ? " · drop an image" : ""}`);
+  if (state.mode === "image" && !state.image) return setStatus("choose an image (or drop one here)");
+  setStatus(`${spec.note} · click text to reshuffle`);
 }
 
 const fontSel = $("font");
@@ -359,32 +362,29 @@ $("eq").addEventListener("change", (e) => { state.equalise = e.target.checked; s
 $("res").addEventListener("input", (e) => { state.res = +e.target.value; store.set("res", state.res); showRes(); schedule(); });
 fontSel.addEventListener("change", (e) => selectFont(e.target.value));
 
-let lastMode = state.mode;
 $("mode").addEventListener("change", (e) => {
   const m = e.target.value;
-  if (m === "image") { $("file").click(); return; } // every pick of "image…" asks for a (new) image
-  state.mode = lastMode = m;
+  state.mode = m;
   if (m !== "image") store.set("mode", m);
   idleStatus(); schedule();
+  // Desktop browsers open the picker straight away. iOS Safari does not count a <select>
+  // change as a tap, so there the "choose…" button (a real <label for=file>) does it.
+  if (m === "image") try { $("file").click(); } catch {}
 });
 $("file").addEventListener("change", (e) => {
   const f = e.target.files && e.target.files[0];
+  if (f) useImage(f);
   e.target.value = "";
-  if (f) useImage(f); else $("mode").value = lastMode;
-});
-// cancelled dialog: keep the old image if there is one, otherwise go back
-$("file").addEventListener("cancel", () => {
-  if (state.image) { state.mode = lastMode = "image"; idleStatus(); schedule(); } else $("mode").value = lastMode;
 });
 
 function useImage(file) {
   const img = new Image();
   img.onload = () => {
     if (state.image) URL.revokeObjectURL(state.image.src);
-    state.image = img; state.mode = lastMode = "image"; $("mode").value = "image";
+    state.image = img; state.mode = "image"; $("mode").value = "image";
     idleStatus(); schedule();
   };
-  img.onerror = () => { setStatus("could not read that image"); $("mode").value = lastMode; };
+  img.onerror = () => setStatus("could not read that image");
   img.src = URL.createObjectURL(file);
 }
 window.addEventListener("dragover", (e) => e.preventDefault());
