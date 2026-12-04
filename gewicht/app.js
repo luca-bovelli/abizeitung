@@ -6,9 +6,13 @@
 import * as hb from "./hb/hbjs.js";
 
 // Each font maps the preview value 0..1000 linearly onto one or more axes.
+// With `bleed`, the axes run their full range over 0..bleed·1000 instead, and above that
+// the ink spreads: the outline is dilated (grown evenly in every direction, like ink on
+// blotting paper) and clipped to the letter's box, until at 1000 the box is solid.
 const FONTS = [
-  { id: "block", name: "Gewicht Block · to rectangles", url: "fonts/gewicht-block.ttf",
-    axes: { wght: [1, 1000] }, note: "OFL, modified Google Sans Flex · rectangles from 800 on" },
+  { id: "block", name: "Gewicht Block · to rectangles", url: "fonts/google-sans-flex.ttf",
+    axes: { wght: [1, 1000], wdth: [100, 25] }, bleed: 0.8,
+    note: "OFL Google Sans Flex · condensing to 800, then ink bleeds to fill each box" },
   { id: "gsf-cond", name: "Google Sans Flex · condensing", url: "fonts/google-sans-flex.ttf",
     axes: { wght: [1, 1000], wdth: [100, 25] }, note: "OFL · wght 1→1000, wdth 100→25" },
   { id: "gsf", name: "Google Sans Flex", url: "fonts/google-sans-flex.ttf",
@@ -29,6 +33,11 @@ const FONTS = [
     fallback: "https://cdn.fontshare.com/wf/J2PZYZURCR7HNQKXCZ4VXYA3K5FFCCLT/PZSZLWHMBCE7FFGOUYDEU33FAESUMA3X/JFDL5FBAQ2WMYL3LGKSCZKAIFCS2UQ63.ttf",
     axes: { wght: [100, 900] }, note: "Fontshare · wght 100→900" },
 ];
+
+// resolution = lines of text on the screen height; the slider is logarithmic
+const MIN_LINES = 3, MAX_LINES = 200;
+const linesFromSlider = (r) => Math.round(MIN_LINES * Math.pow(MAX_LINES / MIN_LINES, r / 1000));
+const sliderFromLines = (l) => Math.round((1000 * Math.log(l / MIN_LINES)) / Math.log(MAX_LINES / MIN_LINES));
 
 const LOREM = `Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore et dolore magna aliqua. Ut enim ad minim veniam, quis nostrud exercitation ullamco laboris nisi ut aliquip ex ea commodo consequat. Duis aute irure dolor in reprehenderit in voluptate velit esse cillum dolore eu fugiat nulla pariatur. Excepteur sint occaecat cupidatat non proident, sunt in culpa qui officia deserunt mollit anim id est laborum. Sed ut perspiciatis unde omnis iste natus error sit voluptatem accusantium doloremque laudantium, totam rem aperiam, eaque ipsa quae ab illo inventore veritatis et quasi architecto beatae vitae dicta sunt explicabo. Nemo enim ipsam voluptatem quia voluptas sit aspernatur aut odit aut fugit, sed quia consequuntur magni dolores eos qui ratione voluptatem sequi nesciunt. Neque porro quisquam est, qui dolorem ipsum quia dolor sit amet, consectetur, adipisci velit, sed quia non numquam eius modi tempora incidunt ut labore et dolore magnam aliquam quaerat voluptatem. Ut enim ad minima veniam, quis nostrum exercitationem ullam corporis suscipit laboriosam, nisi ut aliquid ex ea commodi consequatur? Quis autem vel eum iure reprehenderit qui in ea voluptate velit esse quam nihil molestiae consequatur, vel illum qui dolorem eum fugiat quo voluptas nulla pariatur? At vero eos et accusamus et iusto odio dignissimos ducimus qui blanditiis praesentium voluptatum deleniti atque corrupti quos dolores et quas molestias excepturi sint occaecati cupiditate non provident, similique sunt in culpa qui officia deserunt mollitia animi, id est laborum et dolorum fuga. Et harum quidem rerum facilis est et expedita distinctio. Nam libero tempore, cum soluta nobis est eligendi optio cumque nihil impedit quo minus id quod maxime placeat facere possimus, omnis voluptas assumenda est, omnis dolor repellendus. `;
 
@@ -56,7 +65,8 @@ class VFont {
     this.adv = new Float32Array(LEVELS * n);
     this.advDone = new Uint8Array(LEVELS);
     this.paths = new Array(LEVELS * n);
-    this.cur = -1;
+    this.cur = NaN;
+    this.bleedL = spec.bleed ? Math.round(spec.bleed * (LEVELS - 1)) : LEVELS - 1;
     // vertical metrics at mid weight, in font units: x-height, ascender, descender
     this.setLevel((LEVELS - 1) >> 1);
     const ext = (c) => this.font.glyphExtents(this.font.nominalGlyph(c.codePointAt(0)) ?? 0);
@@ -64,12 +74,61 @@ class VFont {
     this.xh = x ? x.yBearing : this.upem * 0.5;
     this.asc = l ? l.yBearing : this.upem * 0.72;
     this.desc = pq ? -(pq.yBearing + pq.height) : this.upem * 0.2;
+    if (spec.bleed) this.prepareBleed();
   }
   setLevel(L) {
-    if (this.cur === L) return;
-    const t = L / (LEVELS - 1);
+    const t = Math.min(1, L / this.bleedL); // axis position; constant once the bleed starts
+    if (this.cur === t) return;
     this.font.setVariations(this.axes.map((x) => new hb.Variation(x.tag, x.a + (x.b - x.a) * t)));
-    this.cur = L;
+    this.cur = t;
+  }
+  bleed(L) { return L > this.bleedL ? (L - this.bleedL) / (LEVELS - 1 - this.bleedL) : 0; }
+  radius(L, ci) { const NB = LEVELS - 1 - this.bleedL; return this.rAt[ci * (NB + 1) + (L - this.bleedL)]; }
+  // Per letter: its box (full advance; baseline or descender up to x-height, cap height or
+  // ascender, never cutting the outline) and the dilation radius that just fills the box,
+  // found by bisection on a small canvas. Ink coverage rises much faster than the radius,
+  // so the radius for each bleed level is picked to make the coverage of the box rise
+  // evenly from the plain letter to the solid box.
+  prepareBleed() {
+    this.setLevel(this.bleedL);
+    const f = this.font, E = (c) => f.glyphExtents(f.nominalGlyph(c.codePointAt(0)) ?? 0);
+    const xh = E("x").yBearing, asc = E("l").yBearing, cap = (E("H") || E("l")).yBearing;
+    const dsc = E("p").yBearing + E("p").height; // negative
+    const n = CHARS.length, px = 120 / (asc - dsc); // canvas pixels per font unit
+    const NB = LEVELS - 1 - this.bleedL; // bleed levels above the plain letter
+    this.box = new Array(n); this.rAt = new Float32Array(n * (NB + 1));
+    const cv = document.createElement("canvas"), cx = cv.getContext("2d", { willReadFrequently: true });
+    for (let ci = 0; ci < n; ci++) {
+      const gid = this.gids[ci], e = f.glyphExtents(gid), d = f.glyphToPath(gid);
+      if (!e || !d || e.width <= 0) { this.box[ci] = null; continue; } // the space stays empty
+      const yTop = e.yBearing, yBot = e.yBearing + e.height;
+      const top = Math.max(yTop, yTop <= xh * 1.15 ? xh : yTop <= (cap + asc) / 2 ? cap : asc);
+      const bot = Math.min(yBot, yBot < 0.3 * dsc ? dsc : 0);
+      const x0 = Math.min(0, e.xBearing), x1 = Math.max(f.glyphHAdvance(gid), e.xBearing + e.width);
+      const box = (this.box[ci] = { x0, x1, bot, top });
+      const path = new Path2D(d);
+      const w = Math.ceil((x1 - x0) * px) + 4, h = Math.ceil((top - bot) * px) + 4;
+      cv.width = w; cv.height = h;
+      const draw = (r) => {
+        cx.setTransform(1, 0, 0, 1, 0, 0); cx.clearRect(0, 0, w, h);
+        cx.setTransform(px, 0, 0, -px, 2 - x0 * px, 2 + top * px);
+        drawBleed(cx, path, box, r, 0);
+        return cx.getImageData(2, 2, w - 4, h - 4).data;
+      };
+      const full = (r) => { const a = draw(r); for (let i = 3; i < a.length; i += 4) if (a[i] < 200) return false; return true; };
+      const cover = (r) => { const a = draw(r); let sum = 0; for (let i = 3; i < a.length; i += 4) sum += a[i]; return sum / (255 * (a.length / 4)); };
+      let lo = 0, hi = Math.hypot(x1 - x0, top - bot);
+      for (let it = 0; it < 12; it++) { const m = (lo + hi) / 2; if (full(m)) hi = m; else lo = m; }
+      const rf = hi, S = 24, rs = [], cs = [];
+      for (let i = 0; i <= S; i++) { rs.push((rf * i) / S); cs.push(cover(rs[i])); }
+      for (let i = 1; i <= S; i++) cs[i] = Math.max(cs[i], cs[i - 1]);
+      for (let j = 0; j <= NB; j++) { // radius at which coverage reaches its share of the way
+        const c = cs[0] + (cs[S] - cs[0]) * (j / NB);
+        let i = 1; while (i < S && cs[i] < c) i++;
+        const t = cs[i] > cs[i - 1] ? (c - cs[i - 1]) / (cs[i] - cs[i - 1]) : 1;
+        this.rAt[ci * (NB + 1) + j] = j === NB ? rf : rs[i - 1] + (rs[i] - rs[i - 1]) * Math.min(1, Math.max(0, t));
+      }
+    }
   }
   advance(ci, L) { // in font units
     if (!this.advDone[L]) {
@@ -85,11 +144,27 @@ class VFont {
     for (const k of keys) {
       if (this.paths[k] !== undefined) continue;
       const L = (k / n) | 0, ci = k % n;
+      if (L > this.bleedL) { // the bleed reuses the outline where the axes end
+        this.ensurePaths([this.bleedL * n + ci]);
+        this.paths[k] = this.paths[this.bleedL * n + ci];
+        continue;
+      }
       this.setLevel(L);
       const d = this.font.glyphToPath(this.gids[ci]);
       this.paths[k] = d ? new Path2D(d) : null;
     }
   }
+}
+
+// Fill the outline dilated by r (fill plus a stroke of width 2r with round joins is exactly
+// the set of points within r of the letter), clipped to the box. `pad` widens the box a hair
+// sideways so neighbouring boxes overlap instead of leaving an antialiasing seam.
+function drawBleed(cx, path, box, r, pad) {
+  cx.save();
+  cx.beginPath(); cx.rect(box.x0 - pad, box.bot, box.x1 - box.x0 + 2 * pad, box.top - box.bot); cx.clip();
+  cx.fill(path);
+  if (r > 0) { cx.lineWidth = 2 * r; cx.lineJoin = "round"; cx.stroke(path); }
+  cx.restore();
 }
 
 const fontCache = new Map();
@@ -248,7 +323,7 @@ const store = { get(k) { try { return localStorage.getItem("gewicht." + k); } ca
   set(k, v) { try { localStorage.setItem("gewicht." + k, v); } catch {} } };
 
 const state = {
-  res: +(store.get("res") ?? 420),
+  lines: +(store.get("lines") ?? 36),
   font: store.get("font") ?? FONTS[0].id,
   mode: store.get("mode") ?? "gradient",
   seed: (Math.random() * 2 ** 31) | 0,
@@ -258,26 +333,29 @@ const state = {
   vfont: null,
   field: null, fieldKey: "",
 };
-const params = new URLSearchParams(location.search); // ?font=roboto&mode=noise&res=300
+const params = new URLSearchParams(location.search); // ?font=roboto&mode=noise&lines=60
 if (params.has("font")) state.font = params.get("font");
 if (params.has("mode")) state.mode = params.get("mode");
-if (params.has("res")) state.res = +params.get("res");
+if (params.has("lines")) state.lines = +params.get("lines");
+state.lines = Math.round(Math.min(MAX_LINES, Math.max(MIN_LINES, state.lines || 36)));
 if (!FONTS.some((f) => f.id === state.font)) state.font = FONTS[0].id;
 if (!["gradient", "noise", "steps", "radial", "image", "white", "black"].includes(state.mode)) state.mode = "gradient";
 if (state.mode === "image") state.mode = "gradient";
 
 const LEADING = +(new URLSearchParams(location.search).get("lh") || 1.4);
-const sizeFromRes = (r) => 6 * Math.pow(320 / 6, r / 1000);
 
-function layout(vf, field, W, H, size) {
+function layout(vf, field, W, H, lines) {
   const margin = Math.round(Math.max(12, Math.min(W, H) * 0.02));
+  // `lines` rows share the height evenly; the pitch is LEADING x-heights, which sets the size
+  const lineH = (H - 2 * margin) / lines;
+  const size = (lineH / LEADING) * (vf.upem / vf.xh);
   const k = size / vf.upem, n = CHARS.length, T = TEXT_IDX.length;
-  const xh = vf.xh * k, asc = vf.asc * k, desc = vf.desc * k;
-  const lineH = xh * LEADING; // pitch in x-heights: tight, so the lines read as one surface
+  const xh = vf.xh * k;
   const rnd = mulberry32(state.seed ^ 0x9e3779b9);
   const xs = [], ys = [], keys = [];
-  for (let base = margin + asc; base + desc <= H - margin; base += lineH) {
-    const yc = base - xh / 2; // sample at x-height centre
+  for (let row = 0; row < lines; row++) {
+    const yc = margin + lineH * (row + 0.5); // x-height centre, where the field is sampled
+    const base = yc + xh / 2;
     let i = (rnd() * T) | 0, x = margin;
     for (;;) {
       const ci = TEXT_IDX[i % T];
@@ -310,20 +388,22 @@ function render() {
   if (fieldKey !== state.fieldKey) { state.field = makeField(state.mode, W, H); state.fieldKey = fieldKey; }
 
   const t0 = performance.now();
-  const size = sizeFromRes(state.res);
-  const { xs, ys, keys, k } = layout(vf, state.field, W, H, size);
+  const { xs, ys, keys, k } = layout(vf, state.field, W, H, state.lines);
   const missing = [...new Set(keys.filter((key) => vf.paths[key] === undefined))].sort((a, b) => a - b);
   vf.ensurePaths(missing);
 
   ctx.setTransform(1, 0, 0, 1, 0, 0);
   ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, canvas.width, canvas.height);
   ctx.fillStyle = "#000";
-  const s = k * dpr;
+  const s = k * dpr, n = CHARS.length, pad = 0.6 / s;
   for (let j = 0; j < keys.length; j++) {
-    const p = vf.paths[keys[j]];
+    const key = keys[j], p = vf.paths[key];
     if (!p) continue;
     ctx.setTransform(s, 0, 0, -s, xs[j] * dpr, ys[j] * dpr);
-    ctx.fill(p);
+    const L = (key / n) | 0, ci = key % n, b = vf.bleed(L), box = b > 0 && vf.box[ci];
+    if (!box) ctx.fill(p);
+    else if (b >= 1) ctx.fillRect(box.x0 - pad, box.bot, box.x1 - box.x0 + 2 * pad, box.top - box.bot);
+    else drawBleed(ctx, p, box, vf.radius(L, ci), pad);
   }
   ctx.setTransform(1, 0, 0, 1, 0, 0);
   if (params.has("debug")) console.log(`${keys.length} letters, ${missing.length} new paths, ${(performance.now() - t0).toFixed(0)} ms`);
@@ -352,8 +432,8 @@ const fontSel = $("font");
 for (const f of FONTS) fontSel.add(new Option(f.name, f.id));
 fontSel.value = state.font;
 $("mode").value = state.mode;
-$("res").value = state.res;
-const showRes = () => { $("resv").textContent = Math.round(sizeFromRes(state.res)) + "px"; };
+$("res").value = sliderFromLines(state.lines);
+const showRes = () => { $("resv").textContent = state.lines + " lines"; };
 showRes();
 
 // Own dropdown instead of the browser's, so it looks the same everywhere. The hidden <select>
@@ -442,7 +522,11 @@ function syncFit() { for (const b of fitBtns) b.setAttribute("aria-checked", Str
 for (const b of fitBtns) b.addEventListener("click", () => { state.fit = b.value; store.set("fit", state.fit); syncFit(); schedule(); });
 syncFit();
 $("eq").addEventListener("change", (e) => { state.equalise = e.target.checked; store.set("equalise", state.equalise ? "1" : "0"); schedule(); });
-$("res").addEventListener("input", (e) => { state.res = +e.target.value; store.set("res", state.res); showRes(); schedule(); });
+$("res").addEventListener("input", (e) => {
+  const l = linesFromSlider(+e.target.value);
+  if (l === state.lines) return;
+  state.lines = l; store.set("lines", l); showRes(); schedule();
+});
 fontSel.addEventListener("change", (e) => selectFont(e.target.value));
 
 $("mode").addEventListener("change", (e) => {
