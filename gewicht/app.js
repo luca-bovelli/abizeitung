@@ -195,10 +195,10 @@ function imageField(img, W, H) {
   const c = document.createElement("canvas"); c.width = gw; c.height = gh;
   const x = c.getContext("2d", { willReadFrequently: true });
   x.fillStyle = "#fff"; x.fillRect(0, 0, gw, gh);
-  // fit: as large as possible with all of the image on screen; cover: as small as possible
+  // fit: as large as possible with all of the image on screen; fill: as small as possible
   // with no gaps. Centred on the axis that has room to spare.
   const iw = img.naturalWidth || img.width, ih = img.naturalHeight || img.height;
-  const s = (state.fit === "cover" ? Math.max : Math.min)(gw / iw, gh / ih);
+  const s = (state.fit === "fill" ? Math.max : Math.min)(gw / iw, gh / ih);
   const dw = iw * s, dh = ih * s, dx = (gw - dw) / 2, dy = (gh - dh) / 2;
   x.drawImage(img, dx, dy, dw, dh);
   const d = x.getImageData(0, 0, gw, gh).data;
@@ -254,7 +254,7 @@ const state = {
   seed: (Math.random() * 2 ** 31) | 0,
   image: null,
   equalise: store.get("equalise") === "1",
-  fit: store.get("fit") === "cover" ? "cover" : "fit",
+  fit: ["fill", "cover"].includes(store.get("fit")) ? "fill" : "fit", // "cover" was the old name
   vfont: null,
   field: null, fieldKey: "",
 };
