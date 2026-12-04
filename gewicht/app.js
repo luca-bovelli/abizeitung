@@ -55,6 +55,13 @@ class VFont {
     this.advDone = new Uint8Array(LEVELS);
     this.paths = new Array(LEVELS * n);
     this.cur = -1;
+    // vertical metrics at mid weight, in font units: x-height, ascender, descender
+    this.setLevel((LEVELS - 1) >> 1);
+    const ext = (c) => this.font.glyphExtents(this.font.nominalGlyph(c.codePointAt(0)) ?? 0);
+    const x = ext("x"), l = ext("l"), pq = ext("p");
+    this.xh = x ? x.yBearing : this.upem * 0.5;
+    this.asc = l ? l.yBearing : this.upem * 0.72;
+    this.desc = pq ? -(pq.yBearing + pq.height) : this.upem * 0.2;
   }
   setLevel(L) {
     if (this.cur === L) return;
@@ -134,11 +141,19 @@ function perlin(seed) {
 }
 
 // Replace every grid value by its rank, so all values 0..1 are equally likely.
+// Equal values share one rank (the middle of their run), so a flat area such as
+// a white background stays flat instead of being smeared over the whole range.
 function equalise(grid) {
   const n = grid.length, order = new Uint32Array(n).map((_, i) => i);
   order.sort((a, b) => grid[a] - grid[b]);
   const out = new Float32Array(n);
-  for (let r = 0; r < n; r++) out[order[r]] = r / (n - 1);
+  for (let r = 0; r < n; ) {
+    let e = r + 1;
+    while (e < n && grid[order[e]] === grid[order[r]]) e++;
+    const v = (r + e - 1) / 2 / (n - 1);
+    for (let j = r; j < e; j++) out[order[j]] = v;
+    r = e;
+  }
   return out;
 }
 
@@ -181,8 +196,15 @@ function imageField(img, W, H) {
   const s = Math.max(gw / img.width, gh / img.height); // cover
   x.drawImage(img, (gw - img.width * s) / 2, (gh - img.height * s) / 2, img.width * s, img.height * s);
   const d = x.getImageData(0, 0, gw, gh).data, g = new Float32Array(gw * gh);
-  for (let i = 0; i < g.length; i++) g[i] = 1 - (0.2126 * d[i * 4] + 0.7152 * d[i * 4 + 1] + 0.0722 * d[i * 4 + 2]) / 255;
-  return gridSampler(equalise(g), gw, gh, W, H); // dark pixels → heavy letters
+  for (let i = 0; i < g.length; i++) g[i] = 255 - Math.round(0.2126 * d[i * 4] + 0.7152 * d[i * 4 + 1] + 0.0722 * d[i * 4 + 2]);
+  // Stretch contrast (1st to 99th percentile) instead of equalising: flat areas must
+  // keep their tone, so a white background stays white and black stays black.
+  const hist = new Uint32Array(256);
+  for (const v of g) hist[v]++;
+  const pct = (q) => { let acc = 0; for (let v = 0; v < 256; v++) { acc += hist[v]; if (acc >= q * g.length) return v; } return 255; };
+  const lo = pct(0.01), hi = Math.max(lo + 1, pct(0.99));
+  for (let i = 0; i < g.length; i++) g[i] = Math.min(1, Math.max(0, (g[i] - lo) / (hi - lo)));
+  return gridSampler(g, gw, gh, W, H); // dark pixels → heavy letters
 }
 
 function makeField(mode, W, H) {
@@ -223,15 +245,18 @@ if (!FONTS.some((f) => f.id === state.font)) state.font = FONTS[0].id;
 if (!["gradient", "noise", "steps", "radial", "image"].includes(state.mode)) state.mode = "gradient";
 if (state.mode === "image") state.mode = "gradient";
 
+const LEADING = +(new URLSearchParams(location.search).get("lh") || 1.4);
 const sizeFromRes = (r) => 6 * Math.pow(320 / 6, r / 1000);
 
 function layout(vf, field, W, H, size) {
   const margin = Math.round(Math.max(12, Math.min(W, H) * 0.02));
-  const k = size / vf.upem, lineH = size * 1.12, n = CHARS.length, T = TEXT_IDX.length;
+  const k = size / vf.upem, n = CHARS.length, T = TEXT_IDX.length;
+  const xh = vf.xh * k, asc = vf.asc * k, desc = vf.desc * k;
+  const lineH = xh * LEADING; // pitch in x-heights: tight, so the lines read as one surface
   const rnd = mulberry32(state.seed ^ 0x9e3779b9);
   const xs = [], ys = [], keys = [];
-  for (let base = margin + size * 0.86; base + size * 0.22 <= H - margin; base += lineH) {
-    const yc = base - size * 0.36; // sample at x-height centre
+  for (let base = margin + asc; base + desc <= H - margin; base += lineH) {
+    const yc = base - xh / 2; // sample at x-height centre
     let i = (rnd() * T) | 0, x = margin;
     for (;;) {
       const ci = TEXT_IDX[i % T];
@@ -329,7 +354,7 @@ fontSel.addEventListener("change", (e) => selectFont(e.target.value));
 let lastMode = state.mode;
 $("mode").addEventListener("change", (e) => {
   const m = e.target.value;
-  if (m === "image" && !state.image) { $("file").click(); return; }
+  if (m === "image") { $("file").click(); return; } // every pick of "image…" asks for a (new) image
   state.mode = lastMode = m;
   if (m !== "image") store.set("mode", m);
   idleStatus(); schedule();
@@ -339,10 +364,10 @@ $("file").addEventListener("change", (e) => {
   e.target.value = "";
   if (f) useImage(f); else $("mode").value = lastMode;
 });
-// a cancelled file dialog fires no change event: restore the select when focus comes back
-window.addEventListener("focus", () => setTimeout(() => {
-  if (!state.image && $("mode").value === "image") $("mode").value = lastMode;
-}, 300));
+// cancelled dialog: keep the old image if there is one, otherwise go back
+$("file").addEventListener("cancel", () => {
+  if (state.image) { state.mode = lastMode = "image"; idleStatus(); schedule(); } else $("mode").value = lastMode;
+});
 
 function useImage(file) {
   const img = new Image();
