@@ -7,6 +7,8 @@ import * as hb from "./hb/hbjs.js";
 
 // Each font maps the preview value 0..1000 linearly onto one or more axes.
 const FONTS = [
+  { id: "block", name: "Gewicht Block · to rectangles", url: "fonts/gewicht-block.ttf",
+    axes: { wght: [1, 1000] }, note: "OFL, modified Google Sans Flex · rectangles from 800 on" },
   { id: "gsf-cond", name: "Google Sans Flex · condensing", url: "fonts/google-sans-flex.ttf",
     axes: { wght: [1, 1000], wdth: [100, 25] }, note: "OFL · wght 1→1000, wdth 100→25" },
   { id: "gsf", name: "Google Sans Flex", url: "fonts/google-sans-flex.ttf",
@@ -197,8 +199,9 @@ function imageField(img, W, H) {
   x.drawImage(img, (gw - img.width * s) / 2, (gh - img.height * s) / 2, img.width * s, img.height * s);
   const d = x.getImageData(0, 0, gw, gh).data, g = new Float32Array(gw * gh);
   for (let i = 0; i < g.length; i++) g[i] = 255 - Math.round(0.2126 * d[i * 4] + 0.7152 * d[i * 4 + 1] + 0.0722 * d[i * 4 + 2]);
-  // Stretch contrast (1st to 99th percentile) instead of equalising: flat areas must
-  // keep their tone, so a white background stays white and black stays black.
+  if (state.equalise) return gridSampler(equalise(g), gw, gh, W, H); // every tone equally often
+  // Otherwise stretch contrast (1st to 99th percentile): flat areas keep their tone,
+  // so a white background stays white and black stays black.
   const hist = new Uint32Array(256);
   for (const v of g) hist[v]++;
   const pct = (q) => { let acc = 0; for (let v = 0; v < 256; v++) { acc += hist[v]; if (acc >= q * g.length) return v; } return 255; };
@@ -234,6 +237,7 @@ const state = {
   mode: store.get("mode") ?? "gradient",
   seed: (Math.random() * 2 ** 31) | 0,
   image: null,
+  equalise: store.get("equalise") === "1",
   vfont: null,
   field: null, fieldKey: "",
 };
@@ -285,7 +289,7 @@ function render() {
   if (canvas.width !== Math.round(W * dpr) || canvas.height !== Math.round(H * dpr)) {
     canvas.width = Math.round(W * dpr); canvas.height = Math.round(H * dpr);
   }
-  const fieldKey = [state.mode, W, H, state.seed, state.image && state.image.src].join("|");
+  const fieldKey = [state.mode, W, H, state.seed, state.image && state.image.src, state.equalise].join("|");
   if (fieldKey !== state.fieldKey) { state.field = makeField(state.mode, W, H); state.fieldKey = fieldKey; }
 
   const t0 = performance.now();
@@ -319,7 +323,9 @@ function schedule() {
 
 const status = $("status");
 function setStatus(msg) { status.textContent = msg; }
+function syncImageRow() { for (const el of document.querySelectorAll(".img-only")) el.hidden = state.mode !== "image"; }
 function idleStatus() {
+  syncImageRow();
   const spec = FONTS.find((f) => f.id === state.font);
   setStatus(`${spec.note} · click text to reshuffle${state.mode === "image" ? " · drop an image" : ""}`);
 }
@@ -348,6 +354,8 @@ async function selectFont(id) {
   }
 }
 
+$("eq").checked = state.equalise;
+$("eq").addEventListener("change", (e) => { state.equalise = e.target.checked; store.set("equalise", state.equalise ? "1" : "0"); schedule(); });
 $("res").addEventListener("input", (e) => { state.res = +e.target.value; store.set("res", state.res); showRes(); schedule(); });
 fontSel.addEventListener("change", (e) => selectFont(e.target.value));
 

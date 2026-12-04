@@ -25,6 +25,8 @@
   #panel label { white-space: nowrap; }
   #panel select, #panel input { width: 100%; font: inherit; color: var(--ink); }
   #panel select { border: 1px solid var(--line); background: var(--paper); padding: 2px 4px; border-radius: 0; }
+  #panel input[type=checkbox] { width: auto; justify-self: start; margin: 0; accent-color: var(--ink); }
+  #panel [hidden] { display: none; }
   #panel input[type=range] { accent-color: var(--ink); margin: 0; }
   .res { display: grid; grid-template-columns: 1fr 3.5em; gap: 6px; align-items: center; }
   .res output { text-align: right; }
@@ -48,6 +50,8 @@
     <option value="radial">radial</option>
     <option value="image">image…</option>
   </select>
+  <label for="eq" class="img-only" hidden>equalise</label>
+  <input id="eq" type="checkbox" class="img-only" hidden>
   <div id="status"></div>
 </div>
 <input id="file" type="file" accept="image/*" hidden>
