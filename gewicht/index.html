@@ -52,6 +52,11 @@
   .img { display: flex; gap: 12px; align-items: center; }
   .img .btn { border: 1px solid var(--line); padding: 2px 8px; cursor: pointer; }
   .img .eq { display: flex; gap: 5px; align-items: center; cursor: pointer; }
+  .seg { display: flex; justify-self: start; border: 1px solid var(--line); }
+  .seg button { font: inherit; color: var(--ink); background: var(--paper); border: 0; border-radius: 0; padding: 2px 10px; cursor: pointer; -webkit-appearance: none; appearance: none; }
+  .seg button + button { border-left: 1px solid var(--line); }
+  .seg button[aria-checked="true"] { background: var(--ink); color: var(--paper); }
+  .seg button:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
   #file { position: fixed; left: 0; top: 0; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
   #panel [hidden] { display: none; }
   #panel input[type=range] { accent-color: var(--ink); margin: 0; }
@@ -83,6 +88,11 @@
   <div class="img-only img" hidden>
     <label for="file" class="btn">choose…</label>
     <label class="eq"><input id="eq" type="checkbox"> equalise</label>
+  </div>
+  <span class="img-only" id="fit-label" hidden>scale</span>
+  <div class="img-only seg" id="fit" role="radiogroup" aria-labelledby="fit-label" hidden>
+    <button type="button" role="radio" value="fit" title="as large as possible, all of it visible">fit</button>
+    <button type="button" role="radio" value="cover" title="as small as possible, no gaps">cover</button>
   </div>
   <div id="status"></div>
 </div>

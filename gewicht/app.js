@@ -152,7 +152,7 @@ function equalise(grid) {
   for (let r = 0; r < n; ) {
     let e = r + 1;
     while (e < n && grid[order[e]] === grid[order[r]]) e++;
-    const v = (r + e - 1) / 2 / (n - 1);
+    const v = (r + e - 1) / 2 / Math.max(1, n - 1);
     for (let j = r; j < e; j++) out[order[j]] = v;
     r = e;
   }
@@ -195,18 +195,32 @@ function imageField(img, W, H) {
   const c = document.createElement("canvas"); c.width = gw; c.height = gh;
   const x = c.getContext("2d", { willReadFrequently: true });
   x.fillStyle = "#fff"; x.fillRect(0, 0, gw, gh);
-  const s = Math.max(gw / img.width, gh / img.height); // cover
-  x.drawImage(img, (gw - img.width * s) / 2, (gh - img.height * s) / 2, img.width * s, img.height * s);
-  const d = x.getImageData(0, 0, gw, gh).data, g = new Float32Array(gw * gh);
-  for (let i = 0; i < g.length; i++) g[i] = 255 - Math.round(0.2126 * d[i * 4] + 0.7152 * d[i * 4 + 1] + 0.0722 * d[i * 4 + 2]);
-  if (state.equalise) return gridSampler(equalise(g), gw, gh, W, H); // every tone equally often
-  // Otherwise stretch contrast (1st to 99th percentile): flat areas keep their tone,
-  // so a white background stays white and black stays black.
-  const hist = new Uint32Array(256);
-  for (const v of g) hist[v]++;
-  const pct = (q) => { let acc = 0; for (let v = 0; v < 256; v++) { acc += hist[v]; if (acc >= q * g.length) return v; } return 255; };
-  const lo = pct(0.01), hi = Math.max(lo + 1, pct(0.99));
-  for (let i = 0; i < g.length; i++) g[i] = Math.min(1, Math.max(0, (g[i] - lo) / (hi - lo)));
+  // fit: as large as possible with all of the image on screen; cover: as small as possible
+  // with no gaps. Centred on the axis that has room to spare.
+  const iw = img.naturalWidth || img.width, ih = img.naturalHeight || img.height;
+  const s = (state.fit === "cover" ? Math.max : Math.min)(gw / iw, gh / ih);
+  const dw = iw * s, dh = ih * s, dx = (gw - dw) / 2, dy = (gh - dh) / 2;
+  x.drawImage(img, dx, dy, dw, dh);
+  const d = x.getImageData(0, 0, gw, gh).data;
+  // only cells on the image count for the tone statistics; fit's margins stay white (0)
+  const inside = [];
+  for (let y = 0; y < gh; y++) for (let i = 0; i < gw; i++) {
+    if (i + 0.5 >= dx && i + 0.5 <= dx + dw && y + 0.5 >= dy && y + 0.5 <= dy + dh) inside.push(y * gw + i);
+  }
+  let v = new Float32Array(inside.length);
+  inside.forEach((p, j) => { v[j] = 255 - Math.round(0.2126 * d[p * 4] + 0.7152 * d[p * 4 + 1] + 0.0722 * d[p * 4 + 2]); });
+  if (state.equalise) v = equalise(v); // every tone equally often
+  else {
+    // stretch contrast (1st to 99th percentile): flat areas keep their tone,
+    // so a white background stays white and black stays black
+    const hist = new Uint32Array(256);
+    for (const t of v) hist[t]++;
+    const pct = (q) => { let acc = 0; for (let t = 0; t < 256; t++) { acc += hist[t]; if (acc >= q * v.length) return t; } return 255; };
+    const lo = pct(0.01), hi = Math.max(lo + 1, pct(0.99));
+    for (let j = 0; j < v.length; j++) v[j] = Math.min(1, Math.max(0, (v[j] - lo) / (hi - lo)));
+  }
+  const g = new Float32Array(gw * gh);
+  inside.forEach((p, j) => { g[p] = v[j]; });
   return gridSampler(g, gw, gh, W, H); // dark pixels → heavy letters
 }
 
@@ -240,6 +254,7 @@ const state = {
   seed: (Math.random() * 2 ** 31) | 0,
   image: null,
   equalise: store.get("equalise") === "1",
+  fit: store.get("fit") === "cover" ? "cover" : "fit",
   vfont: null,
   field: null, fieldKey: "",
 };
@@ -291,7 +306,7 @@ function render() {
   if (canvas.width !== Math.round(W * dpr) || canvas.height !== Math.round(H * dpr)) {
     canvas.width = Math.round(W * dpr); canvas.height = Math.round(H * dpr);
   }
-  const fieldKey = [state.mode, W, H, state.seed, state.image && state.image.src, state.equalise].join("|");
+  const fieldKey = [state.mode, W, H, state.seed, state.image && state.image.src, state.equalise, state.fit].join("|");
   if (fieldKey !== state.fieldKey) { state.field = makeField(state.mode, W, H); state.fieldKey = fieldKey; }
 
   const t0 = performance.now();
@@ -422,6 +437,10 @@ async function selectFont(id) {
 }
 
 $("eq").checked = state.equalise;
+const fitBtns = [...$("fit").querySelectorAll("button")];
+function syncFit() { for (const b of fitBtns) b.setAttribute("aria-checked", String(b.value === state.fit)); }
+for (const b of fitBtns) b.addEventListener("click", () => { state.fit = b.value; store.set("fit", state.fit); syncFit(); schedule(); });
+syncFit();
 $("eq").addEventListener("change", (e) => { state.equalise = e.target.checked; store.set("equalise", state.equalise ? "1" : "0"); schedule(); });
 $("res").addEventListener("input", (e) => { state.res = +e.target.value; store.set("res", state.res); showRes(); schedule(); });
 fontSel.addEventListener("change", (e) => selectFont(e.target.value));
