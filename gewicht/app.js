@@ -1,0 +1,377 @@
+// Gewicht: every letter takes its variable-font weight from its true position.
+// Fonts are parsed with HarfBuzz (WASM), so advances and outlines are exact for
+// any axis combination. Lines are laid out left to right, one letter at a time:
+// the weight depends on where the letter sits, and where it sits depends on the
+// weights before it.
+import * as hb from "./hb/hbjs.js";
+
+// Each font maps the preview value 0..1000 linearly onto one or more axes.
+const FONTS = [
+  { id: "gsf-cond", name: "Google Sans Flex · condensing", url: "fonts/google-sans-flex.ttf",
+    axes: { wght: [1, 1000], wdth: [100, 25] }, note: "OFL · wght 1→1000, wdth 100→25" },
+  { id: "gsf", name: "Google Sans Flex", url: "fonts/google-sans-flex.ttf",
+    axes: { wght: [1, 1000] }, note: "OFL · wght 1→1000" },
+  { id: "anybody", name: "Anybody · condensing", url: "fonts/anybody.ttf",
+    axes: { wght: [100, 900], wdth: [100, 50] }, note: "OFL · wght 100→900, wdth 100→50" },
+  { id: "roboto", name: "Roboto Flex · parametric", url: "fonts/roboto-flex.ttf",
+    axes: { wght: [100, 1000], GRAD: [-200, 150], XOPQ: [27, 175], YOPQ: [25, 135], XTRA: [603, 323], wdth: [100, 25] },
+    note: "OFL · wght, GRAD, XOPQ, YOPQ, XTRA, wdth together" },
+  { id: "science", name: "Science Gothic · condensing", url: "fonts/science-gothic.ttf",
+    axes: { wght: [100, 900], wdth: [100, 50] }, note: "OFL · wght 100→900, wdth 100→50" },
+  { id: "sofia", name: "Sofia Sans Extra Condensed", url: "fonts/sofia-sans-extra-condensed.ttf",
+    axes: { wght: [1, 1000] }, note: "OFL · wght 1→1000" },
+  { id: "switzer", name: "Switzer", fontshare: "switzer",
+    fallback: "https://cdn.fontshare.com/wf/HJHZ26OECMTXRH7JXPFC7EVIHDSLT2RA/LJRNLR7WCPF3PY3SZ7B2LHNUTQMFNCHL/4MCJYGQDIOOXHWSIIB2OYNDBEALJSOGN.ttf",
+    axes: { wght: [100, 900] }, note: "Fontshare · wght 100→900" },
+  { id: "cabinet", name: "Cabinet Grotesk", fontshare: "cabinet-grotesk",
+    fallback: "https://cdn.fontshare.com/wf/J2PZYZURCR7HNQKXCZ4VXYA3K5FFCCLT/PZSZLWHMBCE7FFGOUYDEU33FAESUMA3X/JFDL5FBAQ2WMYL3LGKSCZKAIFCS2UQ63.ttf",
+    axes: { wght: [100, 900] }, note: "Fontshare · wght 100→900" },
+];
+
+const LOREM = `Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore et dolore magna aliqua. Ut enim ad minim veniam, quis nostrud exercitation ullamco laboris nisi ut aliquip ex ea commodo consequat. Duis aute irure dolor in reprehenderit in voluptate velit esse cillum dolore eu fugiat nulla pariatur. Excepteur sint occaecat cupidatat non proident, sunt in culpa qui officia deserunt mollit anim id est laborum. Sed ut perspiciatis unde omnis iste natus error sit voluptatem accusantium doloremque laudantium, totam rem aperiam, eaque ipsa quae ab illo inventore veritatis et quasi architecto beatae vitae dicta sunt explicabo. Nemo enim ipsam voluptatem quia voluptas sit aspernatur aut odit aut fugit, sed quia consequuntur magni dolores eos qui ratione voluptatem sequi nesciunt. Neque porro quisquam est, qui dolorem ipsum quia dolor sit amet, consectetur, adipisci velit, sed quia non numquam eius modi tempora incidunt ut labore et dolore magnam aliquam quaerat voluptatem. Ut enim ad minima veniam, quis nostrum exercitationem ullam corporis suscipit laboriosam, nisi ut aliquid ex ea commodi consequatur? Quis autem vel eum iure reprehenderit qui in ea voluptate velit esse quam nihil molestiae consequatur, vel illum qui dolorem eum fugiat quo voluptas nulla pariatur? At vero eos et accusamus et iusto odio dignissimos ducimus qui blanditiis praesentium voluptatum deleniti atque corrupti quos dolores et quas molestias excepturi sint occaecati cupiditate non provident, similique sunt in culpa qui officia deserunt mollitia animi, id est laborum et dolorum fuga. Et harum quidem rerum facilis est et expedita distinctio. Nam libero tempore, cum soluta nobis est eligendi optio cumque nihil impedit quo minus id quod maxime placeat facere possimus, omnis voluptas assumenda est, omnis dolor repellendus. `;
+
+const CHARS = [...new Set(LOREM)];
+const CHAR_INDEX = new Map(CHARS.map((c, i) => [c, i]));
+const TEXT_IDX = Uint16Array.from(LOREM, (c) => CHAR_INDEX.get(c));
+const LEVELS = 251; // weight quantised in steps of 4/1000, invisible but keeps caches small
+
+// ---------- fonts ----------
+
+class VFont {
+  constructor(buffer, spec) {
+    this.face = new hb.Face(new hb.Blob(buffer));
+    this.font = new hb.Font(this.face);
+    this.upem = this.face.upem;
+    this.spec = spec;
+    const fvar = new Map(this.face.getAxisInfos ? Object.entries(this.face.getAxisInfos()) : []);
+    this.axes = Object.entries(spec.axes).map(([tag, [a, b]]) => {
+      const info = fvar.get(tag); // clamp to the font's real range if we can read it
+      const lo = info ? info.min : -Infinity, hi = info ? info.max : Infinity;
+      return { tag, a: Math.min(hi, Math.max(lo, a)), b: Math.min(hi, Math.max(lo, b)) };
+    });
+    this.gids = CHARS.map((c) => this.font.nominalGlyph(c.codePointAt(0)) ?? 0);
+    const n = CHARS.length;
+    this.adv = new Float32Array(LEVELS * n);
+    this.advDone = new Uint8Array(LEVELS);
+    this.paths = new Array(LEVELS * n);
+    this.cur = -1;
+  }
+  setLevel(L) {
+    if (this.cur === L) return;
+    const t = L / (LEVELS - 1);
+    this.font.setVariations(this.axes.map((x) => new hb.Variation(x.tag, x.a + (x.b - x.a) * t)));
+    this.cur = L;
+  }
+  advance(ci, L) { // in font units
+    if (!this.advDone[L]) {
+      this.setLevel(L);
+      const n = CHARS.length, base = L * n;
+      for (let i = 0; i < n; i++) this.adv[base + i] = this.font.glyphHAdvance(this.gids[i]);
+      this.advDone[L] = 1;
+    }
+    return this.adv[L * CHARS.length + ci];
+  }
+  ensurePaths(keys) { // keys: sorted list of L*n+ci still missing
+    const n = CHARS.length;
+    for (const k of keys) {
+      if (this.paths[k] !== undefined) continue;
+      const L = (k / n) | 0, ci = k % n;
+      this.setLevel(L);
+      const d = this.font.glyphToPath(this.gids[ci]);
+      this.paths[k] = d ? new Path2D(d) : null;
+    }
+  }
+}
+
+const fontCache = new Map();
+async function fontBytes(spec) {
+  if (spec.url) return (await fetch(spec.url)).arrayBuffer();
+  let url = spec.fallback;
+  try {
+    const css = await (await fetch(`https://api.fontshare.com/v2/css?f[]=${spec.fontshare}@1&display=swap`)).text();
+    const m = css.match(/url\('([^']+\.ttf)'\)/);
+    if (m) url = m[1].startsWith("//") ? "https:" + m[1] : m[1];
+  } catch {}
+  return (await fetch(url)).arrayBuffer();
+}
+function loadFont(spec) {
+  if (!fontCache.has(spec.id)) {
+    fontCache.set(spec.id, fontBytes(spec).then((b) => new VFont(b, spec)).catch((e) => {
+      fontCache.delete(spec.id);
+      throw e;
+    }));
+  }
+  return fontCache.get(spec.id);
+}
+
+// ---------- random, noise, fields ----------
+
+function mulberry32(a) {
+  return () => {
+    a |= 0; a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function perlin(seed) {
+  const rnd = mulberry32(seed), p = new Uint8Array(512), perm = [...Array(256).keys()];
+  for (let i = 255; i > 0; i--) { const j = (rnd() * (i + 1)) | 0; [perm[i], perm[j]] = [perm[j], perm[i]]; }
+  for (let i = 0; i < 512; i++) p[i] = perm[i & 255];
+  const fade = (t) => t * t * t * (t * (t * 6 - 15) + 10);
+  const grad = (h, x, y) => { switch (h & 7) {
+    case 0: return x + y; case 1: return -x + y; case 2: return x - y; case 3: return -x - y;
+    case 4: return x; case 5: return -x; case 6: return y; default: return -y; } };
+  return (x, y) => {
+    const X = Math.floor(x), Y = Math.floor(y), xf = x - X, yf = y - Y, xi = X & 255, yi = Y & 255;
+    const u = fade(xf), v = fade(yf);
+    const aa = p[p[xi] + yi], ab = p[p[xi] + yi + 1], ba = p[p[xi + 1] + yi], bb = p[p[xi + 1] + yi + 1];
+    const x1 = grad(aa, xf, yf) + u * (grad(ba, xf - 1, yf) - grad(aa, xf, yf));
+    const x2 = grad(ab, xf, yf - 1) + u * (grad(bb, xf - 1, yf - 1) - grad(ab, xf, yf - 1));
+    return x1 + v * (x2 - x1);
+  };
+}
+
+// Replace every grid value by its rank, so all values 0..1 are equally likely.
+function equalise(grid) {
+  const n = grid.length, order = new Uint32Array(n).map((_, i) => i);
+  order.sort((a, b) => grid[a] - grid[b]);
+  const out = new Float32Array(n);
+  for (let r = 0; r < n; r++) out[order[r]] = r / (n - 1);
+  return out;
+}
+
+function gridSampler(g, gw, gh, W, H) {
+  return (x, y) => {
+    const fx = Math.min(gw - 1, Math.max(0, (x / W) * gw - 0.5));
+    const fy = Math.min(gh - 1, Math.max(0, (y / H) * gh - 0.5));
+    const x0 = fx | 0, y0 = fy | 0, x1 = Math.min(gw - 1, x0 + 1), y1 = Math.min(gh - 1, y0 + 1);
+    const tx = fx - x0, ty = fy - y0;
+    const a = g[y0 * gw + x0] + (g[y0 * gw + x1] - g[y0 * gw + x0]) * tx;
+    const b = g[y1 * gw + x0] + (g[y1 * gw + x1] - g[y1 * gw + x0]) * tx;
+    return 1000 * (a + (b - a) * ty);
+  };
+}
+
+const smooth = (t) => (t <= 0 ? 0 : t >= 1 ? 1 : t * t * (3 - 2 * t));
+
+function gridSize(W, H, long = 320) {
+  const s = long / Math.max(W, H);
+  return [Math.max(2, Math.round(W * s)), Math.max(2, Math.round(H * s))];
+}
+
+function noiseField(W, H, seed) {
+  const [gw, gh] = gridSize(W, H), n = perlin(seed);
+  const f = 3.2 / Math.max(gw, gh); // about three blobs across the long side
+  const g = new Float32Array(gw * gh);
+  for (let y = 0; y < gh; y++) for (let x = 0; x < gw; x++) {
+    let v = 0, amp = 1, fr = f;
+    for (let o = 0; o < 4; o++) { v += amp * n(x * fr + 17.3 * o, y * fr - 9.1 * o); amp *= 0.5; fr *= 2; }
+    g[y * gw + x] = v;
+  }
+  return gridSampler(equalise(g), gw, gh, W, H);
+}
+
+function imageField(img, W, H) {
+  const [gw, gh] = gridSize(W, H);
+  const c = document.createElement("canvas"); c.width = gw; c.height = gh;
+  const x = c.getContext("2d", { willReadFrequently: true });
+  x.fillStyle = "#fff"; x.fillRect(0, 0, gw, gh);
+  const s = Math.max(gw / img.width, gh / img.height); // cover
+  x.drawImage(img, (gw - img.width * s) / 2, (gh - img.height * s) / 2, img.width * s, img.height * s);
+  const d = x.getImageData(0, 0, gw, gh).data, g = new Float32Array(gw * gh);
+  for (let i = 0; i < g.length; i++) g[i] = 1 - (0.2126 * d[i * 4] + 0.7152 * d[i * 4 + 1] + 0.0722 * d[i * 4 + 2]) / 255;
+  return gridSampler(equalise(g), gw, gh, W, H); // dark pixels → heavy letters
+}
+
+function makeField(mode, W, H) {
+  switch (mode) {
+    case "gradient": return (x, y) => 1000 * smooth((x / W + y / H) / 2);
+    case "noise": return noiseField(W, H, state.seed);
+    case "steps": return (x) => 100 * Math.min(10, Math.max(0, Math.floor((x / W) * 11)));
+    case "radial": return (x, y) => {
+      const d = Math.hypot((x - W / 2) / (W / 2), (y - H / 2) / (H / 2)) / Math.SQRT2;
+      return 1000 * (1 - smooth(d));
+    };
+    case "image": return state.image ? imageField(state.image, W, H) : (x, y) => 1000 * smooth((x / W + y / H) / 2);
+  }
+}
+
+// ---------- layout + render ----------
+
+const canvas = document.getElementById("c");
+const ctx = canvas.getContext("2d");
+const $ = (id) => document.getElementById(id);
+const store = { get(k) { try { return localStorage.getItem("gewicht." + k); } catch { return null; } },
+  set(k, v) { try { localStorage.setItem("gewicht." + k, v); } catch {} } };
+
+const state = {
+  res: +(store.get("res") ?? 420),
+  font: store.get("font") ?? FONTS[0].id,
+  mode: store.get("mode") ?? "gradient",
+  seed: (Math.random() * 2 ** 31) | 0,
+  image: null,
+  vfont: null,
+  field: null, fieldKey: "",
+};
+const params = new URLSearchParams(location.search); // ?font=roboto&mode=noise&res=300
+if (params.has("font")) state.font = params.get("font");
+if (params.has("mode")) state.mode = params.get("mode");
+if (params.has("res")) state.res = +params.get("res");
+if (!FONTS.some((f) => f.id === state.font)) state.font = FONTS[0].id;
+if (!["gradient", "noise", "steps", "radial", "image"].includes(state.mode)) state.mode = "gradient";
+if (state.mode === "image") state.mode = "gradient";
+
+const sizeFromRes = (r) => 6 * Math.pow(320 / 6, r / 1000);
+
+function layout(vf, field, W, H, size) {
+  const margin = Math.round(Math.max(12, Math.min(W, H) * 0.02));
+  const k = size / vf.upem, lineH = size * 1.12, n = CHARS.length, T = TEXT_IDX.length;
+  const rnd = mulberry32(state.seed ^ 0x9e3779b9);
+  const xs = [], ys = [], keys = [];
+  for (let base = margin + size * 0.86; base + size * 0.22 <= H - margin; base += lineH) {
+    const yc = base - size * 0.36; // sample at x-height centre
+    let i = (rnd() * T) | 0, x = margin;
+    for (;;) {
+      const ci = TEXT_IDX[i % T];
+      // the weight depends on the letter's centre, which depends on its own width: iterate
+      let v = field(x + size * 0.25, yc), L = 0, adv = 0;
+      for (let it = 0; it < 3; it++) {
+        L = Math.round((Math.min(1000, Math.max(0, v)) / 1000) * (LEVELS - 1));
+        adv = vf.advance(ci, L) * k;
+        v = field(x + adv / 2, yc);
+      }
+      const L2 = Math.round((Math.min(1000, Math.max(0, v)) / 1000) * (LEVELS - 1));
+      if (L2 !== L) { L = L2; adv = vf.advance(ci, L) * k; }
+      if (x + adv > W - margin) break;
+      xs.push(x); ys.push(base); keys.push(L * n + ci);
+      x += adv; i++;
+    }
+  }
+  return { xs, ys, keys, k };
+}
+
+function render() {
+  const vf = state.vfont;
+  if (!vf) return;
+  const dpr = Math.min(window.devicePixelRatio || 1, 3);
+  const W = window.innerWidth, H = window.innerHeight;
+  if (canvas.width !== Math.round(W * dpr) || canvas.height !== Math.round(H * dpr)) {
+    canvas.width = Math.round(W * dpr); canvas.height = Math.round(H * dpr);
+  }
+  const fieldKey = [state.mode, W, H, state.seed, state.image && state.image.src].join("|");
+  if (fieldKey !== state.fieldKey) { state.field = makeField(state.mode, W, H); state.fieldKey = fieldKey; }
+
+  const t0 = performance.now();
+  const size = sizeFromRes(state.res);
+  const { xs, ys, keys, k } = layout(vf, state.field, W, H, size);
+  const missing = [...new Set(keys.filter((key) => vf.paths[key] === undefined))].sort((a, b) => a - b);
+  vf.ensurePaths(missing);
+
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.fillStyle = "#000";
+  const s = k * dpr;
+  for (let j = 0; j < keys.length; j++) {
+    const p = vf.paths[keys[j]];
+    if (!p) continue;
+    ctx.setTransform(s, 0, 0, -s, xs[j] * dpr, ys[j] * dpr);
+    ctx.fill(p);
+  }
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  if (params.has("debug")) console.log(`${keys.length} letters, ${missing.length} new paths, ${(performance.now() - t0).toFixed(0)} ms`);
+}
+
+let queued = false;
+function schedule() {
+  if (queued) return;
+  queued = true;
+  requestAnimationFrame(() => { queued = false; render(); });
+}
+
+// ---------- ui ----------
+
+const status = $("status");
+function setStatus(msg) { status.textContent = msg; }
+function idleStatus() {
+  const spec = FONTS.find((f) => f.id === state.font);
+  setStatus(`${spec.note} · click text to reshuffle${state.mode === "image" ? " · drop an image" : ""}`);
+}
+
+const fontSel = $("font");
+for (const f of FONTS) fontSel.add(new Option(f.name, f.id));
+fontSel.value = state.font;
+$("mode").value = state.mode;
+$("res").value = state.res;
+const showRes = () => { $("resv").textContent = Math.round(sizeFromRes(state.res)) + "px"; };
+showRes();
+
+async function selectFont(id) {
+  state.font = id; store.set("font", id);
+  const spec = FONTS.find((f) => f.id === id);
+  setStatus(`loading ${spec.name}…`);
+  try {
+    const vf = await loadFont(spec);
+    if (state.font !== id) return;
+    state.vfont = vf;
+    idleStatus();
+    schedule();
+  } catch (e) {
+    if (state.font === id) setStatus(`could not load ${spec.name}`);
+    console.error(e);
+  }
+}
+
+$("res").addEventListener("input", (e) => { state.res = +e.target.value; store.set("res", state.res); showRes(); schedule(); });
+fontSel.addEventListener("change", (e) => selectFont(e.target.value));
+
+let lastMode = state.mode;
+$("mode").addEventListener("change", (e) => {
+  const m = e.target.value;
+  if (m === "image" && !state.image) { $("file").click(); return; }
+  state.mode = lastMode = m;
+  if (m !== "image") store.set("mode", m);
+  idleStatus(); schedule();
+});
+$("file").addEventListener("change", (e) => {
+  const f = e.target.files && e.target.files[0];
+  e.target.value = "";
+  if (f) useImage(f); else $("mode").value = lastMode;
+});
+// a cancelled file dialog fires no change event: restore the select when focus comes back
+window.addEventListener("focus", () => setTimeout(() => {
+  if (!state.image && $("mode").value === "image") $("mode").value = lastMode;
+}, 300));
+
+function useImage(file) {
+  const img = new Image();
+  img.onload = () => {
+    if (state.image) URL.revokeObjectURL(state.image.src);
+    state.image = img; state.mode = lastMode = "image"; $("mode").value = "image";
+    idleStatus(); schedule();
+  };
+  img.onerror = () => { setStatus("could not read that image"); $("mode").value = lastMode; };
+  img.src = URL.createObjectURL(file);
+}
+window.addEventListener("dragover", (e) => e.preventDefault());
+window.addEventListener("drop", (e) => {
+  e.preventDefault();
+  const f = [...(e.dataTransfer?.files || [])].find((x) => x.type.startsWith("image/"));
+  if (f) useImage(f);
+});
+
+canvas.addEventListener("click", () => { state.seed = (Math.random() * 2 ** 31) | 0; schedule(); });
+
+const panel = $("panel"), toggle = $("toggle");
+function setOpen(open) {
+  panel.hidden = !open; toggle.textContent = open ? "×" : "≡";
+  toggle.setAttribute("aria-expanded", String(open)); store.set("open", open ? "1" : "0");
+}
+setOpen(store.get("open") !== "0");
+toggle.addEventListener("click", () => setOpen(panel.hidden));
+
+let resizeTimer;
+window.addEventListener("resize", () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(schedule, 60); });
+
+selectFont(state.font);

@@ -21,6 +21,7 @@ Doppelklick auf einen Rahmen zoomt auf ihn. Direkt zu einem Bereich: `#ausgabe`,
 ## Aufbau
 
 - `index.html`: Leinwand mit allen Seiten
+- `gewicht/`: Vorschau für Variable Fonts von Haarlinie bis Schwarz; jeder Buchstabe bekommt sein Gewicht von seiner echten Position (HarfBuzz/WASM, Schriften als OFL-Teilmengen in `gewicht/fonts/`)
 - `css/canvas.css`: Leinwand, Rahmen, A4-Seiten (Maße in mm über `--mm`/`--pt`)
 - `css/ausgabe.css`: Hauptrichtung Ausgabe
 - `css/systeme.css`: die vier früheren Entwürfe
