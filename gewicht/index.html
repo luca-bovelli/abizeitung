@@ -38,7 +38,7 @@
   }
   .sel-btn[aria-expanded="true"] { background: var(--ink); color: var(--paper); }
   .sel-btn[aria-expanded="true"]::after { transform: rotate(180deg); }
-  .sel-btn:focus-visible, .img .btn:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+  .sel-btn:focus-visible, .btn:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
   .sel-list {
     position: absolute; right: 0; top: calc(100% - 1px); z-index: 3;
     min-width: 100%; width: max-content; max-width: calc(100vw - 24px);
@@ -50,8 +50,10 @@
   .sel-list li.active { background: var(--ink); color: var(--paper); }
   #panel input[type=checkbox] { width: auto; margin: 0; accent-color: var(--ink); }
   .img { display: flex; gap: 12px; align-items: center; }
-  .img .btn { border: 1px solid var(--line); padding: 2px 8px; cursor: pointer; }
+  .btn { border: 1px solid var(--line); padding: 2px 8px; cursor: pointer; font: inherit; color: var(--ink); background: var(--paper); border-radius: 0; -webkit-appearance: none; appearance: none; }
+  .btn:active { background: var(--ink); color: var(--paper); }
   .checks { display: flex; gap: 12px; align-items: center; }
+  #panel > .eq { justify-self: start; }
   .eq { display: flex; gap: 5px; align-items: center; cursor: pointer; }
   .seg { display: flex; justify-self: start; border: 1px solid var(--line); }
   .seg button { font: inherit; color: var(--ink); background: var(--paper); border: 0; border-radius: 0; padding: 2px 10px; cursor: pointer; -webkit-appearance: none; appearance: none; }
@@ -89,6 +91,13 @@
   <div class="checks">
     <label class="eq"><input id="ign-space" type="checkbox"> spaces</label>
     <label class="eq"><input id="ign-punct" type="checkbox"> punctuation</label>
+  </div>
+  <span>colour</span>
+  <label class="eq"><input id="invert" type="checkbox"> white on black</label>
+  <span>export</span>
+  <div class="checks">
+    <button type="button" class="btn" id="export-svg">svg</button>
+    <button type="button" class="btn" id="export-png">png</button>
   </div>
   <span class="img-only" hidden>image</span>
   <div class="img-only img" hidden>

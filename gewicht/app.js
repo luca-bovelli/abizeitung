@@ -68,6 +68,7 @@ class VFont {
     this.adv = new Float32Array(LEVELS * n);
     this.advDone = new Uint8Array(LEVELS);
     this.paths = new Array(LEVELS * n);
+    this.pathD = new Array(LEVELS * n); // the same outlines as SVG path data, for export
     this.cur = NaN;
     this.bleedL = spec.bleed ? Math.round(spec.bleed * (LEVELS - 1)) : LEVELS - 1;
     // vertical metrics at mid weight, in font units: x-height, ascender, descender
@@ -247,11 +248,13 @@ class VFont {
       if (L > this.bleedL) { // the bleed reuses the outline where the axes end
         this.ensurePaths([this.bleedL * n + ci]);
         this.paths[k] = this.paths[this.bleedL * n + ci];
+        this.pathD[k] = this.pathD[this.bleedL * n + ci];
         continue;
       }
       this.setLevel(L);
       const d = this.font.glyphToPath(this.gids[ci]);
       this.paths[k] = d ? new Path2D(d) : null;
+      this.pathD[k] = d || null;
     }
   }
 }
@@ -441,6 +444,8 @@ const state = {
   equalise: store.get("equalise") === "1",
   ignoreSpaces: store.get("ignoreSpaces") === "1",
   ignorePunct: store.get("ignorePunct") === "1",
+  invert: store.get("invert") === "1",
+  last: null, // the last layout drawn, for export
   fit: ["fill", "cover"].includes(store.get("fit")) ? "fill" : "fit", // "cover" was the old name
   vfont: null,
   field: null, fieldKey: "",
@@ -558,13 +563,18 @@ function render() {
   if (fieldKey !== state.fieldKey) { state.field = makeField(state.mode, W, H); state.fieldKey = fieldKey; }
 
   const t0 = performance.now();
-  const { xs, ys, keys, k } = layout(vf, state.field, W, H, state.lines);
+  // White on black: the letters now carry the light, so a pixel's darkness d asks for
+  // 1 − d of white ink. The picture keeps its tones; only the ink flips.
+  const base = state.field, field = state.invert ? (x, y) => 1000 - base(x, y) : base;
+  const { xs, ys, keys, k } = layout(vf, field, W, H, state.lines);
   const missing = [...new Set(keys.filter((key) => vf.paths[key] === undefined))].sort((a, b) => a - b);
   vf.ensurePaths(missing);
 
   ctx.setTransform(1, 0, 0, 1, 0, 0);
-  ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, canvas.width, canvas.height);
-  ctx.fillStyle = "#000";
+  const [paper, ink] = state.invert ? ["#000", "#fff"] : ["#fff", "#000"];
+  ctx.fillStyle = paper; ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.fillStyle = ink; ctx.strokeStyle = ink;
+  state.last = { vf, xs, ys, keys, k, W, H, paper, ink };
   const s = k * dpr, n = CHARS.length, pad = 0.6 / s;
   for (let j = 0; j < keys.length; j++) {
     const key = keys[j], p = vf.paths[key];
@@ -578,6 +588,56 @@ function render() {
   ctx.setTransform(1, 0, 0, 1, 0, 0);
   if (params.has("debug")) console.log(`${keys.length} letters, ${missing.length} new paths, ${(performance.now() - t0).toFixed(0)} ms`);
 }
+
+// ---------- export ----------
+
+function download(blob, ext) {
+  const name = `gewicht-${state.font}-${state.mode}-${state.lines}lines${state.invert ? "-inverted" : ""}.${ext}`;
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob); a.download = name;
+  document.body.append(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+}
+
+// Vector export of exactly what is on screen: every outline once in <defs>, each letter a
+// <use> with its position and scale. Bleeding letters are the outline plus a round-joined
+// stroke of width 2r, clipped to the letter's box, the same construction as on canvas.
+function exportSVG() {
+  const r = state.last;
+  if (!r) return;
+  const { vf, xs, ys, keys, k, W, H, paper, ink } = r, n = CHARS.length;
+  const num = (v, d = 2) => +v.toFixed(d);
+  const defs = new Map(), clips = new Set(), body = [], pad = 0.4 / k;
+  for (let j = 0; j < keys.length; j++) {
+    const key = keys[j], L = (key / n) | 0, ci = key % n;
+    if (!vf.pathD[key]) continue;
+    const id = "g" + (L > vf.bleedL ? vf.bleedL * n + ci : key);
+    const tr = `matrix(${num(k, 6)} 0 0 ${num(-k, 6)} ${num(xs[j])} ${num(ys[j])})`;
+    const b = vf.bleed(L), box = b > 0 && vf.box[ci];
+    if (box && b >= 1) {
+      body.push(`<rect transform="${tr}" x="${num(box.x0 - pad, 1)}" y="${num(box.bot, 1)}" width="${num(box.x1 - box.x0 + 2 * pad, 1)}" height="${num(box.top - box.bot, 1)}"/>`);
+      continue;
+    }
+    defs.set(id, vf.pathD[key]);
+    if (!box) { body.push(`<use xlink:href="#${id}" transform="${tr}"/>`); continue; }
+    clips.add(ci);
+    body.push(`<g transform="${tr}" clip-path="url(#b${ci})"><use xlink:href="#${id}"/>` +
+      `<use xlink:href="#${id}" fill="none" stroke="${ink}" stroke-width="${num(2 * vf.radius(L, ci), 1)}" stroke-linejoin="round"/></g>`);
+  }
+  const clipDefs = [...clips].map((ci) => {
+    const bx = vf.box[ci];
+    return `<clipPath id="b${ci}"><rect x="${num(bx.x0 - pad, 1)}" y="${num(bx.bot, 1)}" width="${num(bx.x1 - bx.x0 + 2 * pad, 1)}" height="${num(bx.top - bx.bot, 1)}"/></clipPath>`;
+  });
+  const svg = [
+    `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}">`,
+    `<defs>`, ...[...defs].map(([id, d]) => `<path id="${id}" d="${d}"/>`), ...clipDefs, `</defs>`,
+    `<rect width="${W}" height="${H}" fill="${paper}"/>`,
+    `<g fill="${ink}">`, ...body, `</g>`, `</svg>`,
+  ].join("\n");
+  download(new Blob([svg], { type: "image/svg+xml" }), "svg");
+}
+
+function exportPNG() { canvas.toBlob((b) => b && download(b, "png"), "image/png"); }
 
 let queued = false;
 function schedule() {
@@ -689,7 +749,9 @@ async function selectFont(id) {
 }
 
 $("eq").checked = state.equalise;
-for (const [id, key] of [["ign-space", "ignoreSpaces"], ["ign-punct", "ignorePunct"]]) {
+$("export-svg").addEventListener("click", exportSVG);
+$("export-png").addEventListener("click", exportPNG);
+for (const [id, key] of [["ign-space", "ignoreSpaces"], ["ign-punct", "ignorePunct"], ["invert", "invert"]]) {
   $(id).checked = state[key];
   $(id).addEventListener("change", (e) => { state[key] = e.target.checked; store.set(key, state[key] ? "1" : "0"); idleStatus(); schedule(); });
 }
