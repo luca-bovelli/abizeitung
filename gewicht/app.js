@@ -214,6 +214,39 @@ class VFont {
     return this.pick[ci * (COV_STEPS + 1) + Math.round(Math.min(COV_STEPS, Math.max(0, want * 1000)))];
   }
   cov(ci, L) { return this.coverage[ci * LEVELS + L]; }
+  // +1 if outer contours run anticlockwise (y up, as in CFF fonts), −1 if clockwise (TrueType)
+  outerSign() {
+    if (this._sign) return this._sign;
+    const ci = CHAR_INDEX.get("l") ?? 0, d = this.font.glyphToPath(this.gids[ci]) || "";
+    const v = (d.match(/-?\d*\.?\d+(?:e[-+]?\d+)?/gi) || []).map(Number);
+    let a = 0;
+    for (let i = 0; i + 3 < v.length; i += 2) a += v[i] * v[i + 3] - v[i + 2] * v[i + 1];
+    return (this._sign = a < 0 ? -1 : 1);
+  }
+  // Outline (font units, y up) of a bleeding letter, traced from a large rendering.
+  traceBleed(L, ci) {
+    const n = CHARS.length, key = L * n + ci;
+    this.traced = this.traced || new Map();
+    if (this.traced.has(key)) return this.traced.get(key);
+    this.ensurePaths([this.bleedL * n + ci]);
+    const box = this.box[ci], path = this.paths[this.bleedL * n + ci], px = 300 / this.upem;
+    const w = Math.ceil((box.x1 - box.x0) * px) + 4, h = Math.ceil((box.top - box.bot) * px) + 4;
+    const cv = (this._tc = this._tc || document.createElement("canvas"));
+    cv.width = w; cv.height = h;
+    const cx = cv.getContext("2d", { willReadFrequently: true });
+    cx.setTransform(px, 0, 0, -px, 2 - box.x0 * px, 2 + box.top * px);
+    drawBleed(cx, path, box, this.radius(L, ci), 0);
+    const a = cx.getImageData(0, 0, w, h).data, A = new Float32Array(w * h);
+    for (let i = 0; i < A.length; i++) A[i] = a[i * 4 + 3];
+    const flip = this.outerSign() < 0; // traced loops run anticlockwise (y up) around the ink
+    const d = marchingSquares(A, w, h, 128).map((loop) => {
+      let pts = simplify(loop, 0.3).map(([X, Y]) => [box.x0 + (X - 2) / px, box.top - (Y - 2) / px]);
+      if (flip) pts = pts.reverse();
+      return "M" + pts.map(([x, y]) => `${+x.toFixed(1)},${+y.toFixed(1)}`).join("L") + "Z";
+    }).join("");
+    this.traced.set(key, d);
+    return d;
+  }
   // The darkness scale: lightest and darkest average ink share of running text, letters
   // weighted by how often they occur. Ignored characters (skip[ci]) don't count.
   tone(skip) {
@@ -409,7 +442,10 @@ function imageField(img, W, H) {
   }
   const g = new Float32Array(gw * gh);
   inside.forEach((p, j) => { g[p] = v[j]; });
-  return gridSampler(g, gw, gh, W, H); // dark pixels → heavy letters
+  const field = gridSampler(g, gw, gh, W, H); // dark pixels → heavy letters
+  // where the image sits on screen: text is only set there (fit leaves bands empty)
+  field.rect = { x: (dx * W) / gw, y: (dy * H) / gh, w: (dw * W) / gw, h: (dh * H) / gh };
+  return field;
 }
 
 function makeField(mode, W, H) {
@@ -472,8 +508,15 @@ const LEADING = +(new URLSearchParams(location.search).get("lh") || 1.4);
 // larger area the ink adds up to the tone.
 function layout(vf, field, W, H, lines) {
   const margin = Math.round(Math.max(12, Math.min(W, H) * 0.02));
-  // `lines` rows share the height evenly; the pitch is LEADING x-heights, which sets the size
-  const lineH = (H - 2 * margin) / lines;
+  // The text fills the screen inside the margin, or only the image where it doesn't
+  // cover the screen (fit). `lines` rows share that height evenly; the pitch is
+  // LEADING x-heights, which sets the size.
+  let X0 = margin, X1 = W - margin, Y0 = margin, Y1 = H - margin;
+  if (field.rect) {
+    const r = field.rect;
+    X0 = Math.max(X0, r.x); X1 = Math.min(X1, r.x + r.w); Y0 = Math.max(Y0, r.y); Y1 = Math.min(Y1, r.y + r.h);
+  }
+  const lineH = (Y1 - Y0) / lines;
   const size = (lineH / LEADING) * (vf.upem / vf.xh);
   const k = size / vf.upem, n = CHARS.length, T = TEXT_IDX.length;
   // ignored characters keep the plain weight for their tone and pass debts straight on
@@ -505,10 +548,10 @@ function layout(vf, field, W, H, lines) {
     }
   };
   for (let row = 0; row < lines; row++) {
-    const yc = margin + lineH * (row + 0.5); // x-height centre, where the field is sampled
+    const yc = Y0 + lineH * (row + 0.5); // x-height centre, where the field is sampled
     const base = yc + xh / 2;
     [cur, nxt] = [nxt, cur]; nxt.fill(0);
-    let i = (rnd() * T) | 0, x = margin, carry = 0;
+    let i = (rnd() * T) | 0, x = X0, carry = 0;
     for (;;) {
       const ci = TEXT_IDX[i % T];
       // the level depends on the letter's width (centre, cell area, debts under it),
@@ -520,7 +563,7 @@ function layout(vf, field, W, H, lines) {
           L = Math.round(d * (LEVELS - 1));
           adv = vf.advance(ci, L) * k;
         }
-        if (x + adv > W - margin) break;
+        if (x + adv > X1) break;
         carry += span(cur, x, x + adv, true);
         xs.push(x); ys.push(base); keys.push(L * n + ci);
         x += adv; i++;
@@ -533,7 +576,7 @@ function layout(vf, field, W, H, lines) {
         L = vf.level(ci, want, d);
         adv = vf.advance(ci, L) * k;
       }
-      if (x + adv > W - margin) break;
+      if (x + adv > X1) break;
       const area = adv * lineH;
       const owed = carry + span(cur, x, x + adv, true);
       const err = clampE((lo + (hi - lo) * d) * area + owed - vf.cov(ci, L) * area);
@@ -548,7 +591,9 @@ function layout(vf, field, W, H, lines) {
     if (DEBUG) dbg.lost += Math.abs(carry);
   }
   if (DEBUG) console.log(`ink ${(dbg.ink / dbg.area).toFixed(3)} wanted ${(dbg.want / dbg.area).toFixed(3)} lost at line ends ${(dbg.lost / dbg.area).toFixed(4)}`);
-  return { xs, ys, keys, k };
+  // what an export shows: the text area plus the margin around it (with fit, the image's shape)
+  const bounds = { x: X0 - margin, y: Y0 - margin, w: X1 - X0 + 2 * margin, h: Y1 - Y0 + 2 * margin };
+  return { xs, ys, keys, k, bounds };
 }
 
 function render() {
@@ -565,8 +610,9 @@ function render() {
   const t0 = performance.now();
   // White on black: the letters now carry the light, so a pixel's darkness d asks for
   // 1 − d of white ink. The picture keeps its tones; only the ink flips.
-  const base = state.field, field = state.invert ? (x, y) => 1000 - base(x, y) : base;
-  const { xs, ys, keys, k } = layout(vf, field, W, H, state.lines);
+  const base = state.field;
+  const field = state.invert ? Object.assign((x, y) => 1000 - base(x, y), { rect: base.rect }) : base;
+  const { xs, ys, keys, k, bounds } = layout(vf, field, W, H, state.lines);
   const missing = [...new Set(keys.filter((key) => vf.paths[key] === undefined))].sort((a, b) => a - b);
   vf.ensurePaths(missing);
 
@@ -574,7 +620,7 @@ function render() {
   const [paper, ink] = state.invert ? ["#000", "#fff"] : ["#fff", "#000"];
   ctx.fillStyle = paper; ctx.fillRect(0, 0, canvas.width, canvas.height);
   ctx.fillStyle = ink; ctx.strokeStyle = ink;
-  state.last = { vf, xs, ys, keys, k, W, H, paper, ink };
+  state.last = { vf, xs, ys, keys, k, bounds, dpr, paper, ink };
   const s = k * dpr, n = CHARS.length, pad = 0.6 / s;
   for (let j = 0; j < keys.length; j++) {
     const key = keys[j], p = vf.paths[key];
@@ -599,45 +645,110 @@ function download(blob, ext) {
   setTimeout(() => URL.revokeObjectURL(a.href), 10000);
 }
 
-// Vector export of exactly what is on screen: every outline once in <defs>, each letter a
-// <use> with its position and scale. Bleeding letters are the outline plus a round-joined
-// stroke of width 2r, clipped to the letter's box, the same construction as on canvas.
+// Vector export of exactly what is on screen, as ONE path (plus a background rectangle),
+// so design tools get a single shape instead of thousands of objects. Each outline is
+// moved and scaled into place point by point. Bleeding letters can't be written as a
+// plain outline (on screen they are outline + thick round stroke, clipped), so they are
+// drawn large on a hidden canvas and traced (marching squares, then simplified); full
+// blocks are rectangles. All contours run the font's way round, so they merge cleanly.
 function exportSVG() {
   const r = state.last;
   if (!r) return;
-  const { vf, xs, ys, keys, k, W, H, paper, ink } = r, n = CHARS.length;
-  const num = (v, d = 2) => +v.toFixed(d);
-  const defs = new Map(), clips = new Set(), body = [], pad = 0.4 / k;
+  const { vf, xs, ys, keys, k, bounds: B, paper, ink } = r, n = CHARS.length;
+  const out = [];
+  const num = (v) => +v.toFixed(2);
+  const place = (d, x, y) => { // font-unit path data → screen, y flipped
+    let odd = false;
+    for (const t of d.match(/[MLQCZ]|-?\d*\.?\d+(?:e[-+]?\d+)?/gi)) {
+      if (t >= "A") { out.push(t); continue; }
+      out.push(num(odd ? y - k * t - B.y : x + k * t - B.x)); // relative to the export area
+      odd = !odd;
+    }
+  };
+  const sign = vf.outerSign();
   for (let j = 0; j < keys.length; j++) {
     const key = keys[j], L = (key / n) | 0, ci = key % n;
     if (!vf.pathD[key]) continue;
-    const id = "g" + (L > vf.bleedL ? vf.bleedL * n + ci : key);
-    const tr = `matrix(${num(k, 6)} 0 0 ${num(-k, 6)} ${num(xs[j])} ${num(ys[j])})`;
     const b = vf.bleed(L), box = b > 0 && vf.box[ci];
-    if (box && b >= 1) {
-      body.push(`<rect transform="${tr}" x="${num(box.x0 - pad, 1)}" y="${num(box.bot, 1)}" width="${num(box.x1 - box.x0 + 2 * pad, 1)}" height="${num(box.top - box.bot, 1)}"/>`);
-      continue;
-    }
-    defs.set(id, vf.pathD[key]);
-    if (!box) { body.push(`<use xlink:href="#${id}" transform="${tr}"/>`); continue; }
-    clips.add(ci);
-    body.push(`<g transform="${tr}" clip-path="url(#b${ci})"><use xlink:href="#${id}"/>` +
-      `<use xlink:href="#${id}" fill="none" stroke="${ink}" stroke-width="${num(2 * vf.radius(L, ci), 1)}" stroke-linejoin="round"/></g>`);
+    if (!box) place(vf.pathD[key], xs[j], ys[j]);
+    else if (b >= 1) {
+      const pts = [[box.x0, box.bot], [box.x1, box.bot], [box.x1, box.top], [box.x0, box.top]]; // anticlockwise, y up
+      if (sign < 0) pts.reverse();
+      place("M" + pts.map((q) => q.join(",")).join("L") + "Z", xs[j], ys[j]);
+    } else place(vf.traceBleed(L, ci), xs[j], ys[j]);
   }
-  const clipDefs = [...clips].map((ci) => {
-    const bx = vf.box[ci];
-    return `<clipPath id="b${ci}"><rect x="${num(bx.x0 - pad, 1)}" y="${num(bx.bot, 1)}" width="${num(bx.x1 - bx.x0 + 2 * pad, 1)}" height="${num(bx.top - bx.bot, 1)}"/></clipPath>`;
-  });
+  const d = out.join(" ").replace(/ ?([MLQCZ]) ?/g, "$1");
   const svg = [
-    `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}">`,
-    `<defs>`, ...[...defs].map(([id, d]) => `<path id="${id}" d="${d}"/>`), ...clipDefs, `</defs>`,
-    `<rect width="${W}" height="${H}" fill="${paper}"/>`,
-    `<g fill="${ink}">`, ...body, `</g>`, `</svg>`,
+    `<svg xmlns="http://www.w3.org/2000/svg" width="${num(B.w)}" height="${num(B.h)}" viewBox="0 0 ${num(B.w)} ${num(B.h)}">`,
+    `<rect width="${num(B.w)}" height="${num(B.h)}" fill="${paper}"/>`,
+    `<path fill="${ink}" fill-rule="nonzero" d="${d}"/>`,
+    `</svg>`,
   ].join("\n");
   download(new Blob([svg], { type: "image/svg+xml" }), "svg");
 }
 
-function exportPNG() { canvas.toBlob((b) => b && download(b, "png"), "image/png"); }
+// Contours of the level-128 line of an alpha grid (w × h, a 0-border all round), with
+// the inside on the right-hand side on screen. Each cell's crossings are paired going
+// round the cell, so every edge starts exactly one segment and segments chain into loops.
+function marchingSquares(A, w, h, iso) {
+  const next = new Map(), pos = new Map(), V = w * h;
+  const point = (e) => {
+    if (pos.has(e)) return;
+    let x0, y0, x1, y1;
+    if (e < V) { x0 = e % w; y0 = (e / w) | 0; x1 = x0 + 1; y1 = y0; } else { x0 = (e - V) % w; y0 = ((e - V) / w) | 0; x1 = x0; y1 = y0 + 1; }
+    const a = A[y0 * w + x0], b = A[y1 * w + x1], t = (iso - a) / (b - a);
+    pos.set(e, [x0 + (x1 - x0) * t + 0.5, y0 + (y1 - y0) * t + 0.5]);
+  };
+  const ins = [0, 0, 0, 0], E = [0, 0, 0, 0], cr = [], dir = [];
+  for (let y = 0; y < h - 1; y++) for (let x = 0; x < w - 1; x++) {
+    ins[0] = A[y * w + x] >= iso; ins[1] = A[y * w + x + 1] >= iso; ins[2] = A[(y + 1) * w + x + 1] >= iso; ins[3] = A[(y + 1) * w + x] >= iso;
+    if (ins[0] === ins[1] && ins[1] === ins[2] && ins[2] === ins[3]) continue;
+    E[0] = y * w + x; E[1] = V + y * w + x + 1; E[2] = (y + 1) * w + x; E[3] = V + y * w + x; // top, right, bottom, left
+    cr.length = 0; dir.length = 0;
+    for (let e = 0; e < 4; e++) if (ins[e] !== ins[(e + 1) & 3]) { cr.push(E[e]); dir.push(ins[e]); }
+    for (let c = 0; c < cr.length; c++) if (dir[c]) { // leaving the inside: run back to where it entered
+      const from = cr[c], to = cr[(c - 1 + cr.length) % cr.length];
+      next.set(from, to); point(from); point(to);
+    }
+  }
+  const loops = [], seen = new Set();
+  for (const start of next.keys()) {
+    if (seen.has(start)) continue;
+    const loop = [];
+    for (let e = start; e !== undefined && !seen.has(e); e = next.get(e)) { seen.add(e); loop.push(pos.get(e)); }
+    if (loop.length > 2) loops.push(loop);
+  }
+  return loops;
+}
+
+function simplify(pts, tol) { // Ramer–Douglas–Peucker on a closed loop
+  if (pts.length < 8) return pts;
+  const keep = new Uint8Array(pts.length); keep[0] = 1;
+  let far = 0, fd = -1;
+  for (let i = 1; i < pts.length; i++) { const d = Math.hypot(pts[i][0] - pts[0][0], pts[i][1] - pts[0][1]); if (d > fd) { fd = d; far = i; } }
+  keep[far] = 1;
+  const stack = [[0, far], [far, pts.length]];
+  while (stack.length) {
+    const [a, b] = stack.pop();
+    const P = pts[a], Q = pts[b % pts.length], dx = Q[0] - P[0], dy = Q[1] - P[1], len = Math.hypot(dx, dy) || 1;
+    let mi = -1, md = tol;
+    for (let i = a + 1; i < b; i++) {
+      const d = Math.abs((pts[i][0] - P[0]) * dy - (pts[i][1] - P[1]) * dx) / len;
+      if (d > md) { md = d; mi = i; }
+    }
+    if (mi >= 0) { keep[mi] = 1; stack.push([a, mi], [mi, b]); }
+  }
+  return pts.filter((_, i) => keep[i]);
+}
+
+function exportPNG() { // the same area as the SVG, at screen resolution
+  const r = state.last;
+  if (!r) return;
+  const { bounds: B, dpr } = r, c = document.createElement("canvas");
+  c.width = Math.round(B.w * dpr); c.height = Math.round(B.h * dpr);
+  c.getContext("2d").drawImage(canvas, Math.round(B.x * dpr), Math.round(B.y * dpr), c.width, c.height, 0, 0, c.width, c.height);
+  c.toBlob((b) => b && download(b, "png"), "image/png");
+}
 
 let queued = false;
 function schedule() {
