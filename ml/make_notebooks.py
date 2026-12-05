@@ -118,8 +118,10 @@ rows = [json.loads(l) for l in open(RESULTS, encoding="utf-8")]
 pd.DataFrame(rows).sort_values("score", ascending=False)[["time", "name", "score", "words", "fill", "seconds", "problems", "H"]]'''
 
 
-def nb(cells):
+def nb(cells, name):
     n = nbf.v4.new_notebook()
+    for i, c in enumerate(cells):
+        c.id = f"{name.split('_')[0]}-{i:02d}"  # stable ids, so rebuilding changes nothing
     n.cells = cells
     n.metadata = {"accelerator": "GPU", "colab": {"provenance": []}, "kernelspec": {"name": "python3", "display_name": "Python 3"}}
     return n
@@ -288,5 +290,5 @@ if __name__ == "__main__":
         exec(compile(src, name, "exec"), {"__name__": "__main__"})
     else:
         for name, cells in notebooks.items():
-            nbf.write(nb(cells), HERE / f"{name}.ipynb")
+            nbf.write(nb(cells, name), HERE / f"{name}.ipynb")
             print("wrote", name)
