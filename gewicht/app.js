@@ -43,6 +43,8 @@ const LOREM = `Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do e
 
 const CHARS = [...new Set(LOREM)];
 const CHAR_INDEX = new Map(CHARS.map((c, i) => [c, i]));
+const IS_SPACE = CHARS.map((c) => /\s/.test(c));
+const IS_PUNCT = CHARS.map((c) => !/\s/.test(c) && !/\p{L}/u.test(c));
 const TEXT_IDX = Uint16Array.from(LOREM, (c) => CHAR_INDEX.get(c));
 const LEVELS = 251; // weight quantised in steps of 4/1000, invisible but keeps caches small
 const COV_STEPS = 1500; // coverage lookup 0..1.5 in steps of 0.001
@@ -182,19 +184,17 @@ class VFont {
     const freq = new Float64Array(n);
     for (const ci of TEXT_IDX) freq[ci]++;
     this.inked = CHARS.map((_, ci) => cov.subarray(ci * LEVELS, (ci + 1) * LEVELS).some((x) => x > 0));
-    let inkLo = 0, areaLo = 0, inkHi = 0, areaHi = 0;
-    for (let ci = 0; ci < n; ci++) {
+    this.freq = freq;
+    this.tones = new Map();
+    for (let ci = 0; ci < n; ci++) { // lightest and darkest level per letter
       let Lmin = 0, Lmax = LEVELS - 1; // an empty glyph (the space) follows the tone: thin when light
       if (this.inked[ci]) for (let L = 0; L < LEVELS; L++) {
         if (cov[ci * LEVELS + L] < cov[ci * LEVELS + Lmin]) Lmin = L;
         if (cov[ci * LEVELS + L] > cov[ci * LEVELS + Lmax]) Lmax = L;
       }
-      const aLo = this.advance(ci, Lmin), aHi = this.advance(ci, Lmax);
-      inkLo += freq[ci] * cov[ci * LEVELS + Lmin] * aLo; areaLo += freq[ci] * aLo;
-      inkHi += freq[ci] * cov[ci * LEVELS + Lmax] * aHi; areaHi += freq[ci] * aHi;
+      this.lmin = this.lmin || new Uint8Array(n); this.lmax = this.lmax || new Uint8Array(n);
+      this.lmin[ci] = Lmin; this.lmax[ci] = Lmax;
     }
-    const lo = inkLo / areaLo, hi = inkHi / areaHi;
-    this.tone = hi > lo ? { lo, hi } : { lo: 0, hi: 1 };
     this.pick = new Uint8Array(n * (COV_STEPS + 1));
     for (let ci = 0; ci < n; ci++) {
       if (!this.inked[ci]) continue;
@@ -213,6 +213,23 @@ class VFont {
     return this.pick[ci * (COV_STEPS + 1) + Math.round(Math.min(COV_STEPS, Math.max(0, want * 1000)))];
   }
   cov(ci, L) { return this.coverage[ci * LEVELS + L]; }
+  // The darkness scale: lightest and darkest average ink share of running text, letters
+  // weighted by how often they occur. Ignored characters (skip[ci]) don't count.
+  tone(skip) {
+    const key = skip.join("");
+    if (!this.tones.has(key)) {
+      let inkLo = 0, areaLo = 0, inkHi = 0, areaHi = 0;
+      for (let ci = 0; ci < CHARS.length; ci++) {
+        if (skip[ci]) continue;
+        const f = this.freq[ci], a0 = this.advance(ci, this.lmin[ci]), a1 = this.advance(ci, this.lmax[ci]);
+        inkLo += f * this.cov(ci, this.lmin[ci]) * a0; areaLo += f * a0;
+        inkHi += f * this.cov(ci, this.lmax[ci]) * a1; areaHi += f * a1;
+      }
+      const lo = inkLo / areaLo, hi = inkHi / areaHi;
+      this.tones.set(key, hi > lo ? { lo, hi } : { lo: 0, hi: 1 });
+    }
+    return this.tones.get(key);
+  }
   advance(ci, L) { // in font units
     if (!this.advDone[L]) {
       this.setLevel(L);
@@ -422,6 +439,8 @@ const state = {
   seed: (Math.random() * 2 ** 31) | 0,
   image: null,
   equalise: store.get("equalise") === "1",
+  ignoreSpaces: store.get("ignoreSpaces") === "1",
+  ignorePunct: store.get("ignorePunct") === "1",
   fit: ["fill", "cover"].includes(store.get("fit")) ? "fill" : "fit", // "cover" was the old name
   vfont: null,
   field: null, fieldKey: "",
@@ -452,7 +471,9 @@ function layout(vf, field, W, H, lines) {
   const lineH = (H - 2 * margin) / lines;
   const size = (lineH / LEADING) * (vf.upem / vf.xh);
   const k = size / vf.upem, n = CHARS.length, T = TEXT_IDX.length;
-  const xh = vf.xh * k, { lo, hi } = vf.tone;
+  // ignored characters keep the plain weight for their tone and pass debts straight on
+  const skip = CHARS.map((_, ci) => (state.ignoreSpaces && IS_SPACE[ci]) || (state.ignorePunct && IS_PUNCT[ci]));
+  const xh = vf.xh * k, { lo, hi } = vf.tone(skip);
   const rnd = mulberry32(state.seed ^ 0x9e3779b9);
   const xs = [], ys = [], keys = [], dbg = { ink: 0, want: 0, area: 0, lost: 0 };
   // column buffers in px; `cur` holds what the line above handed down, `nxt` collects for the next
@@ -488,6 +509,18 @@ function layout(vf, field, W, H, lines) {
       // the level depends on the letter's width (centre, cell area, debts under it),
       // which depends on the level: iterate
       let adv = size * 0.5, L = 0, want = 0, d = 0;
+      if (skip[ci]) {
+        for (let it = 0; it < 3; it++) {
+          d = Math.min(1000, Math.max(0, field(x + adv / 2, yc))) / 1000;
+          L = Math.round(d * (LEVELS - 1));
+          adv = vf.advance(ci, L) * k;
+        }
+        if (x + adv > W - margin) break;
+        carry += span(cur, x, x + adv, true);
+        xs.push(x); ys.push(base); keys.push(L * n + ci);
+        x += adv; i++;
+        continue;
+      }
       for (let it = 0; it < 3; it++) {
         d = Math.min(1000, Math.max(0, field(x + adv / 2, yc))) / 1000;
         const area = adv * lineH;
@@ -562,7 +595,7 @@ function idleStatus() {
   syncImageRow(); syncSelects();
   const spec = FONTS.find((f) => f.id === state.font);
   if (state.mode === "image" && !state.image) return setStatus("choose an image (or drop one here)");
-  const tone = state.vfont && state.vfont.tone;
+  const tone = state.vfont && state.vfont.tone(CHARS.map((_, ci) => (state.ignoreSpaces && IS_SPACE[ci]) || (state.ignorePunct && IS_PUNCT[ci])));
   setStatus(`${spec.note}${tone ? ` · black = ${Math.round(tone.hi * 100)} % ink` : ""} · click text to reshuffle`);
 }
 
@@ -656,6 +689,10 @@ async function selectFont(id) {
 }
 
 $("eq").checked = state.equalise;
+for (const [id, key] of [["ign-space", "ignoreSpaces"], ["ign-punct", "ignorePunct"]]) {
+  $(id).checked = state[key];
+  $(id).addEventListener("change", (e) => { state[key] = e.target.checked; store.set(key, state[key] ? "1" : "0"); idleStatus(); schedule(); });
+}
 const fitBtns = [...$("fit").querySelectorAll("button")];
 function syncFit() { for (const b of fitBtns) b.setAttribute("aria-checked", String(b.value === state.fit)); }
 for (const b of fitBtns) b.addEventListener("click", () => { state.fit = b.value; store.set("fit", state.fit); syncFit(); schedule(); });
