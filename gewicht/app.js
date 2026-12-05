@@ -75,6 +75,7 @@ class VFont {
     this.asc = l ? l.yBearing : this.upem * 0.72;
     this.desc = pq ? -(pq.yBearing + pq.height) : this.upem * 0.2;
     if (spec.bleed) this.prepareBleed();
+    this.computeCoverage();
   }
   setLevel(L) {
     const t = Math.min(1, L / this.bleedL); // axis position; constant once the bleed starts
@@ -130,6 +131,65 @@ class VFont {
       }
     }
   }
+  // How dark a letter makes the cell it stands for: ink area / (advance × line pitch), so
+  // a lowercase letter is measured against the whole line height, not just its x-height.
+  // Every letter is drawn at every 5th level and its pixels are added up; the levels in
+  // between are interpolated. Then for each target darkness 0..1000 the level whose
+  // coverage comes closest is stored, per letter.
+  computeCoverage() {
+    const n = CHARS.length, em = 48, k = em / this.upem, cellW = 2 * em, cellH = 2 * em;
+    const lineFU = LEADING * this.xh; // line pitch in font units, same as in layout()
+    const cv = document.createElement("canvas"); cv.width = cellW * n; cv.height = cellH;
+    const cx = cv.getContext("2d", { willReadFrequently: true });
+    const cov = new Float32Array(n * LEVELS), samples = [];
+    for (let L = 0; L < LEVELS; L += 5) samples.push(L);
+    if (samples[samples.length - 1] !== LEVELS - 1) samples.push(LEVELS - 1);
+    for (const L of samples) {
+      this.ensurePaths(CHARS.map((_, ci) => L * n + ci));
+      cx.setTransform(1, 0, 0, 1, 0, 0); cx.clearRect(0, 0, cv.width, cv.height);
+      for (let ci = 0; ci < n; ci++) {
+        const path = this.paths[L * n + ci];
+        if (!path) continue;
+        cx.setTransform(k, 0, 0, -k, ci * cellW + 0.5 * em, 1.25 * em);
+        const b = this.bleed(L), box = b > 0 && this.box[ci];
+        if (!box) cx.fill(path);
+        else if (b >= 1) cx.fillRect(box.x0, box.bot, box.x1 - box.x0, box.top - box.bot);
+        else drawBleed(cx, path, box, this.radius(L, ci), 0);
+      }
+      const a = cx.getImageData(0, 0, cv.width, cv.height).data, sums = new Float64Array(n);
+      for (let y = 0; y < cellH; y++) {
+        const row = y * cv.width;
+        for (let x = 0; x < cv.width; x++) sums[(x / cellW) | 0] += a[(row + x) * 4 + 3];
+      }
+      for (let ci = 0; ci < n; ci++) {
+        const ink = sums[ci] / 255 / (k * k), adv = this.advance(ci, L); // font units²
+        cov[ci * LEVELS + L] = adv > 0 ? ink / (adv * lineFU) : 0;
+      }
+    }
+    for (let j = 0; j + 1 < samples.length; j++) {
+      const A = samples[j], B = samples[j + 1];
+      for (let L = A + 1; L < B; L++) {
+        const t = (L - A) / (B - A);
+        for (let ci = 0; ci < n; ci++) cov[ci * LEVELS + L] = cov[ci * LEVELS + A] * (1 - t) + cov[ci * LEVELS + B] * t;
+      }
+    }
+    this.coverage = cov;
+    this.pick = new Uint8Array(n * 1001);
+    for (let ci = 0; ci < n; ci++) {
+      const c = cov.subarray(ci * LEVELS, (ci + 1) * LEVELS);
+      if (!c.some((x) => x > 0)) { // no ink (the space): keep the width in step with its neighbours
+        for (let d = 0; d <= 1000; d++) this.pick[ci * 1001 + d] = Math.round((d / 1000) * (LEVELS - 1));
+        continue;
+      }
+      for (let d = 0; d <= 1000; d++) {
+        const t = d / 1000;
+        let best = 0, err = Infinity;
+        for (let L = 0; L < LEVELS; L++) { const e = Math.abs(c[L] - t); if (e < err - 1e-9) { err = e; best = L; } }
+        this.pick[ci * 1001 + d] = best;
+      }
+    }
+  }
+  level(ci, v) { return this.pick[ci * 1001 + Math.round(Math.min(1000, Math.max(0, v)))]; }
   advance(ci, L) { // in font units
     if (!this.advDone[L]) {
       this.setLevel(L);
@@ -265,6 +325,11 @@ function noiseField(W, H, seed) {
   return gridSampler(equalise(g), gw, gh, W, H);
 }
 
+const SRGB_LIN = Float32Array.from({ length: 256 }, (_, i) => {
+  const c = i / 255;
+  return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+});
+
 function imageField(img, W, H) {
   const [gw, gh] = gridSize(W, H);
   const c = document.createElement("canvas"); c.width = gw; c.height = gh;
@@ -282,15 +347,20 @@ function imageField(img, W, H) {
   for (let y = 0; y < gh; y++) for (let i = 0; i < gw; i++) {
     if (i + 0.5 >= dx && i + 0.5 <= dx + dw && y + 0.5 >= dy && y + 0.5 <= dy + dh) inside.push(y * gw + i);
   }
+  // Darkness = the share of black ink a pixel needs: black and white mixed at that ratio
+  // give the pixel's luminance in linear light (sRGB 128 needs about 78 % black, not 50 %).
   let v = new Float32Array(inside.length);
-  inside.forEach((p, j) => { v[j] = 255 - Math.round(0.2126 * d[p * 4] + 0.7152 * d[p * 4 + 1] + 0.0722 * d[p * 4 + 2]); });
-  if (state.equalise) v = equalise(v); // every tone equally often
+  inside.forEach((p, j) => {
+    const Y = 0.2126 * SRGB_LIN[d[p * 4]] + 0.7152 * SRGB_LIN[d[p * 4 + 1]] + 0.0722 * SRGB_LIN[d[p * 4 + 2]];
+    v[j] = Math.round(1000 * (1 - Y));
+  });
+  if (state.equalise) v = equalise(v); // every darkness equally often
   else {
     // stretch contrast (1st to 99th percentile): flat areas keep their tone,
     // so a white background stays white and black stays black
-    const hist = new Uint32Array(256);
+    const hist = new Uint32Array(1001);
     for (const t of v) hist[t]++;
-    const pct = (q) => { let acc = 0; for (let t = 0; t < 256; t++) { acc += hist[t]; if (acc >= q * v.length) return t; } return 255; };
+    const pct = (q) => { let acc = 0; for (let t = 0; t <= 1000; t++) { acc += hist[t]; if (acc >= q * v.length) return t; } return 1000; };
     const lo = pct(0.01), hi = Math.max(lo + 1, pct(0.99));
     for (let j = 0; j < v.length; j++) v[j] = Math.min(1, Math.max(0, (v[j] - lo) / (hi - lo)));
   }
@@ -362,11 +432,11 @@ function layout(vf, field, W, H, lines) {
       // the weight depends on the letter's centre, which depends on its own width: iterate
       let v = field(x + size * 0.25, yc), L = 0, adv = 0;
       for (let it = 0; it < 3; it++) {
-        L = Math.round((Math.min(1000, Math.max(0, v)) / 1000) * (LEVELS - 1));
+        L = vf.level(ci, v); // the level whose ink share of the cell matches the darkness
         adv = vf.advance(ci, L) * k;
         v = field(x + adv / 2, yc);
       }
-      const L2 = Math.round((Math.min(1000, Math.max(0, v)) / 1000) * (LEVELS - 1));
+      const L2 = vf.level(ci, v);
       if (L2 !== L) { L = L2; adv = vf.advance(ci, L) * k; }
       if (x + adv > W - margin) break;
       xs.push(x); ys.push(base); keys.push(L * n + ci);
@@ -508,6 +578,7 @@ async function selectFont(id) {
     const vf = await loadFont(spec);
     if (state.font !== id) return;
     state.vfont = vf;
+    if (params.has("debug")) window.vf = vf;
     idleStatus();
     schedule();
   } catch (e) {
