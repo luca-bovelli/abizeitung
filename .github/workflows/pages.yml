@@ -25,8 +25,10 @@ jobs:
       - uses: actions/configure-pages@v5
       # Pages lets browsers cache files for 10 minutes; a fresh page with a stale cached
       # script breaks Gewicht. A new script URL per deploy rules that out.
-      - name: Version Gewicht's script URL
-        run: sed -i "s|src=\"app.js\"|src=\"app.js?v=${GITHUB_SHA::8}\"|" gewicht/index.html
+      - name: Version Gewicht's script URLs
+        run: |
+          sed -i "s|src=\"app.js\"|src=\"app.js?v=${GITHUB_SHA::8}\"|" gewicht/index.html gewicht/wolke/index.html
+          sed -i "s|from \"./engine.js\"|from \"./engine.js?v=${GITHUB_SHA::8}\"|" gewicht/wolke/app.js
       - uses: actions/upload-pages-artifact@v3
         with:
           path: .
