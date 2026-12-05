@@ -45,6 +45,7 @@ const CHARS = [...new Set(LOREM)];
 const CHAR_INDEX = new Map(CHARS.map((c, i) => [c, i]));
 const TEXT_IDX = Uint16Array.from(LOREM, (c) => CHAR_INDEX.get(c));
 const LEVELS = 251; // weight quantised in steps of 4/1000, invisible but keeps caches small
+const COV_STEPS = 1500; // coverage lookup 0..1.5 in steps of 0.001
 
 // ---------- fonts ----------
 
@@ -134,12 +135,12 @@ class VFont {
   // How dark a letter makes the cell it stands for: ink area / (advance × line pitch), so
   // a lowercase letter is measured against the whole line height, not just its x-height.
   // Every letter is drawn at every 5th level and its pixels are added up; the levels in
-  // between are interpolated. Then for each target darkness 0..1000 the level whose
-  // coverage comes closest is stored, per letter.
-  // No font reaches 100 % ink, so the darkness scale is stretched over the range every
-  // letter can reach: 0 → the lightest share all letters can go down to, 1000 → the
-  // darkest share all letters can reach. Punctuation is left out of that (a full stop
-  // can't get very dark) and simply goes as far as it can.
+  // between are interpolated. Then for each coverage 0..1.5 (in 0.001 steps) the level
+  // that comes closest is stored, per letter.
+  // The darkness scale 0..1000 runs from the lightest to the darkest tone running text
+  // can reach on average (spaces included, letters weighted by how often they occur), so
+  // black is as black as the font gets. Letters that can't reach a tone on their own are
+  // balanced by their neighbours (error diffusion in layout()).
   computeCoverage() {
     const n = CHARS.length, em = 48, k = em / this.upem, cellW = 2 * em, cellH = 2 * em;
     const lineFU = LEADING * this.xh; // line pitch in font units, same as in layout()
@@ -178,30 +179,40 @@ class VFont {
       }
     }
     this.coverage = cov;
-    let lo = 0, hi = Infinity;
+    const freq = new Float64Array(n);
+    for (const ci of TEXT_IDX) freq[ci]++;
+    this.inked = CHARS.map((_, ci) => cov.subarray(ci * LEVELS, (ci + 1) * LEVELS).some((x) => x > 0));
+    let inkLo = 0, areaLo = 0, inkHi = 0, areaHi = 0;
     for (let ci = 0; ci < n; ci++) {
-      if (!/\p{L}/u.test(CHARS[ci])) continue;
-      const c = cov.subarray(ci * LEVELS, (ci + 1) * LEVELS);
-      lo = Math.max(lo, Math.min(...c)); hi = Math.min(hi, Math.max(...c));
-    }
-    if (!(hi > lo)) { lo = 0; hi = 1; }
-    this.tone = { lo, hi };
-    this.pick = new Uint8Array(n * 1001);
-    for (let ci = 0; ci < n; ci++) {
-      const c = cov.subarray(ci * LEVELS, (ci + 1) * LEVELS);
-      if (!c.some((x) => x > 0)) { // no ink (the space): keep the width in step with its neighbours
-        for (let d = 0; d <= 1000; d++) this.pick[ci * 1001 + d] = Math.round((d / 1000) * (LEVELS - 1));
-        continue;
+      let Lmin = 0, Lmax = LEVELS - 1; // an empty glyph (the space) follows the tone: thin when light
+      if (this.inked[ci]) for (let L = 0; L < LEVELS; L++) {
+        if (cov[ci * LEVELS + L] < cov[ci * LEVELS + Lmin]) Lmin = L;
+        if (cov[ci * LEVELS + L] > cov[ci * LEVELS + Lmax]) Lmax = L;
       }
-      for (let d = 0; d <= 1000; d++) {
-        const t = lo + ((hi - lo) * d) / 1000;
+      const aLo = this.advance(ci, Lmin), aHi = this.advance(ci, Lmax);
+      inkLo += freq[ci] * cov[ci * LEVELS + Lmin] * aLo; areaLo += freq[ci] * aLo;
+      inkHi += freq[ci] * cov[ci * LEVELS + Lmax] * aHi; areaHi += freq[ci] * aHi;
+    }
+    const lo = inkLo / areaLo, hi = inkHi / areaHi;
+    this.tone = hi > lo ? { lo, hi } : { lo: 0, hi: 1 };
+    this.pick = new Uint8Array(n * (COV_STEPS + 1));
+    for (let ci = 0; ci < n; ci++) {
+      if (!this.inked[ci]) continue;
+      const c = cov.subarray(ci * LEVELS, (ci + 1) * LEVELS);
+      for (let q = 0; q <= COV_STEPS; q++) {
+        const t = q / 1000;
         let best = 0, err = Infinity;
         for (let L = 0; L < LEVELS; L++) { const e = Math.abs(c[L] - t); if (e < err - 1e-9) { err = e; best = L; } }
-        this.pick[ci * 1001 + d] = best;
+        this.pick[ci * (COV_STEPS + 1) + q] = best;
       }
     }
   }
-  level(ci, v) { return this.pick[ci * 1001 + Math.round(Math.min(1000, Math.max(0, v)))]; }
+  // level for a wanted coverage; an empty glyph (space) just follows the darkness d (0..1)
+  level(ci, want, d) {
+    if (!this.inked[ci]) return Math.round(Math.min(1, Math.max(0, d)) * (LEVELS - 1));
+    return this.pick[ci * (COV_STEPS + 1) + Math.round(Math.min(COV_STEPS, Math.max(0, want * 1000)))];
+  }
+  cov(ci, L) { return this.coverage[ci * LEVELS + L]; }
   advance(ci, L) { // in font units
     if (!this.advDone[L]) {
       this.setLevel(L);
@@ -424,37 +435,81 @@ if (!FONTS.some((f) => f.id === state.font)) state.font = FONTS[0].id;
 if (!["gradient", "noise", "steps", "radial", "image", "white", "black"].includes(state.mode)) state.mode = "gradient";
 if (state.mode === "image") state.mode = "gradient";
 
+const DEBUG = new URLSearchParams(location.search).has("debug");
 const LEADING = +(new URLSearchParams(location.search).get("lh") || 1.4);
 
+// Error diffusion along the text. Each letter stands for a cell (its advance × the line
+// pitch) and should put ink = darkness × cell area into it. It picks the level that gets
+// closest, counting what earlier letters owe; what is still missing (or too much) is
+// handed on like Floyd–Steinberg: 7/16 to the next letter, 9/16 to the line below,
+// spread 3:5:1 over the stretch under, left of and right of the letter. The line below
+// collects it from a buffer of narrow columns as its letters land on them. So a full
+// stop that can't get dark enough makes its neighbours a bit heavier, and over any
+// larger area the ink adds up to the tone.
 function layout(vf, field, W, H, lines) {
   const margin = Math.round(Math.max(12, Math.min(W, H) * 0.02));
   // `lines` rows share the height evenly; the pitch is LEADING x-heights, which sets the size
   const lineH = (H - 2 * margin) / lines;
   const size = (lineH / LEADING) * (vf.upem / vf.xh);
   const k = size / vf.upem, n = CHARS.length, T = TEXT_IDX.length;
-  const xh = vf.xh * k;
+  const xh = vf.xh * k, { lo, hi } = vf.tone;
   const rnd = mulberry32(state.seed ^ 0x9e3779b9);
-  const xs = [], ys = [], keys = [];
+  const xs = [], ys = [], keys = [], dbg = { ink: 0, want: 0, area: 0, lost: 0 };
+  // column buffers in px; `cur` holds what the line above handed down, `nxt` collects for the next
+  const bw = Math.max(1, lineH / 4), nb = Math.ceil(W / bw) + 4;
+  let cur = new Float64Array(nb), nxt = new Float64Array(nb);
+  const cap = 2 * lineH * lineH; // no single debt bigger than about three letters' worth
+  const clampE = (e) => Math.max(-cap, Math.min(cap, e));
+  const span = (buf, a, b, take) => { // sum of buf over [a, b), optionally removing it
+    let sum = 0;
+    for (let j = Math.max(0, Math.floor(a / bw)), J = Math.min(nb - 1, Math.floor(b / bw)); j <= J; j++) {
+      const f = (Math.min(b, (j + 1) * bw) - Math.max(a, j * bw)) / bw;
+      if (f <= 0) continue;
+      sum += buf[j] * f;
+      if (take) buf[j] -= buf[j] * f;
+    }
+    return sum;
+  };
+  const spread = (buf, a, b, amount) => { // add amount evenly over [a, b)
+    a = Math.max(0, a); b = Math.min(nb * bw, b);
+    if (b <= a) return;
+    for (let j = Math.floor(a / bw), J = Math.min(nb - 1, Math.floor(b / bw)); j <= J; j++) {
+      const w = Math.min(b, (j + 1) * bw) - Math.max(a, j * bw);
+      if (w > 0) buf[j] += (amount * w) / (b - a);
+    }
+  };
   for (let row = 0; row < lines; row++) {
     const yc = margin + lineH * (row + 0.5); // x-height centre, where the field is sampled
     const base = yc + xh / 2;
-    let i = (rnd() * T) | 0, x = margin;
+    [cur, nxt] = [nxt, cur]; nxt.fill(0);
+    let i = (rnd() * T) | 0, x = margin, carry = 0;
     for (;;) {
       const ci = TEXT_IDX[i % T];
-      // the weight depends on the letter's centre, which depends on its own width: iterate
-      let v = field(x + size * 0.25, yc), L = 0, adv = 0;
+      // the level depends on the letter's width (centre, cell area, debts under it),
+      // which depends on the level: iterate
+      let adv = size * 0.5, L = 0, want = 0, d = 0;
       for (let it = 0; it < 3; it++) {
-        L = vf.level(ci, v); // the level whose ink share of the cell matches the darkness
+        d = Math.min(1000, Math.max(0, field(x + adv / 2, yc))) / 1000;
+        const area = adv * lineH;
+        want = lo + (hi - lo) * d + (carry + span(cur, x, x + adv, false)) / area;
+        L = vf.level(ci, want, d);
         adv = vf.advance(ci, L) * k;
-        v = field(x + adv / 2, yc);
       }
-      const L2 = vf.level(ci, v);
-      if (L2 !== L) { L = L2; adv = vf.advance(ci, L) * k; }
       if (x + adv > W - margin) break;
+      const area = adv * lineH;
+      const owed = carry + span(cur, x, x + adv, true);
+      const err = clampE((lo + (hi - lo) * d) * area + owed - vf.cov(ci, L) * area);
+      carry = (err * 7) / 16;
+      spread(nxt, x - adv, x, (err * 3) / 16);
+      spread(nxt, x, x + adv, (err * 5) / 16);
+      spread(nxt, x + adv, x + 2 * adv, err / 16);
       xs.push(x); ys.push(base); keys.push(L * n + ci);
+      if (DEBUG) { dbg.ink += vf.cov(ci, L) * area; dbg.want += (lo + (hi - lo) * d) * area; dbg.area += area; }
       x += adv; i++;
     }
+    if (DEBUG) dbg.lost += Math.abs(carry);
   }
+  if (DEBUG) console.log(`ink ${(dbg.ink / dbg.area).toFixed(3)} wanted ${(dbg.want / dbg.area).toFixed(3)} lost at line ends ${(dbg.lost / dbg.area).toFixed(4)}`);
   return { xs, ys, keys, k };
 }
 
