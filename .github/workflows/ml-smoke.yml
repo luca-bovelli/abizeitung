@@ -1,0 +1,38 @@
+name: Wolke ML smoke test
+
+# The shared core of the Colab notebooks, checked on every change: it must typeset a valid
+# layout (no overlaps, sizes and shares inside their margins) on a small canvas.
+on:
+  push:
+    branches: [main]
+    paths: ["ml/**", ".github/workflows/ml-smoke.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install CPU PyTorch and friends
+        run: |
+          pip install -q torch --index-url https://download.pytorch.org/whl/cpu
+          pip install -q fonttools scipy pillow numpy nbformat matplotlib
+      - name: Notebooks are up to date
+        working-directory: ml
+        run: python make_notebooks.py && git diff --exit-code -- '*.ipynb'
+      - name: Typeset, render, judge, validate
+        working-directory: ml
+        run: python smoke.py 256 smoke.png
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: smoke-preview
+          path: |
+            ml/smoke.png
+            ml/smoke.svg
