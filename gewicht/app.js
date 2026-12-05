@@ -136,6 +136,10 @@ class VFont {
   // Every letter is drawn at every 5th level and its pixels are added up; the levels in
   // between are interpolated. Then for each target darkness 0..1000 the level whose
   // coverage comes closest is stored, per letter.
+  // No font reaches 100 % ink, so the darkness scale is stretched over the range every
+  // letter can reach: 0 → the lightest share all letters can go down to, 1000 → the
+  // darkest share all letters can reach. Punctuation is left out of that (a full stop
+  // can't get very dark) and simply goes as far as it can.
   computeCoverage() {
     const n = CHARS.length, em = 48, k = em / this.upem, cellW = 2 * em, cellH = 2 * em;
     const lineFU = LEADING * this.xh; // line pitch in font units, same as in layout()
@@ -174,6 +178,14 @@ class VFont {
       }
     }
     this.coverage = cov;
+    let lo = 0, hi = Infinity;
+    for (let ci = 0; ci < n; ci++) {
+      if (!/\p{L}/u.test(CHARS[ci])) continue;
+      const c = cov.subarray(ci * LEVELS, (ci + 1) * LEVELS);
+      lo = Math.max(lo, Math.min(...c)); hi = Math.min(hi, Math.max(...c));
+    }
+    if (!(hi > lo)) { lo = 0; hi = 1; }
+    this.tone = { lo, hi };
     this.pick = new Uint8Array(n * 1001);
     for (let ci = 0; ci < n; ci++) {
       const c = cov.subarray(ci * LEVELS, (ci + 1) * LEVELS);
@@ -182,7 +194,7 @@ class VFont {
         continue;
       }
       for (let d = 0; d <= 1000; d++) {
-        const t = d / 1000;
+        const t = lo + ((hi - lo) * d) / 1000;
         let best = 0, err = Infinity;
         for (let L = 0; L < LEVELS; L++) { const e = Math.abs(c[L] - t); if (e < err - 1e-9) { err = e; best = L; } }
         this.pick[ci * 1001 + d] = best;
@@ -495,7 +507,8 @@ function idleStatus() {
   syncImageRow(); syncSelects();
   const spec = FONTS.find((f) => f.id === state.font);
   if (state.mode === "image" && !state.image) return setStatus("choose an image (or drop one here)");
-  setStatus(`${spec.note} · click text to reshuffle`);
+  const tone = state.vfont && state.vfont.tone;
+  setStatus(`${spec.note}${tone ? ` · black = ${Math.round(tone.hi * 100)} % ink` : ""} · click text to reshuffle`);
 }
 
 const fontSel = $("font");
