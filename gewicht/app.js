@@ -481,6 +481,8 @@ const state = {
   ignoreSpaces: store.get("ignoreSpaces") === "1",
   ignorePunct: store.get("ignorePunct") === "1",
   invert: store.get("invert") === "1",
+  exportH: Math.min(20000, Math.max(100, +(store.get("exportH") ?? 2000) || 2000)),
+  margin: Math.min(5000, Math.max(0, +(store.get("margin") ?? 40) || 0)),
   last: null, // the last layout drawn, for export
   fit: ["fill", "cover"].includes(store.get("fit")) ? "fill" : "fit", // "cover" was the old name
   vfont: null,
@@ -507,16 +509,10 @@ const LEADING = +(new URLSearchParams(location.search).get("lh") || 1.4);
 // stop that can't get dark enough makes its neighbours a bit heavier, and over any
 // larger area the ink adds up to the tone.
 function layout(vf, field, W, H, lines) {
-  const margin = Math.round(Math.max(12, Math.min(W, H) * 0.02));
-  // The text fills the screen inside the margin, or only the image where it doesn't
-  // cover the screen (fit). `lines` rows share that height evenly; the pitch is
-  // LEADING x-heights, which sets the size.
-  let X0 = margin, X1 = W - margin, Y0 = margin, Y1 = H - margin;
-  if (field.rect) {
-    const r = field.rect;
-    X0 = Math.max(X0, r.x); X1 = Math.min(X1, r.x + r.w); Y0 = Math.max(Y0, r.y); Y1 = Math.min(Y1, r.y + r.h);
-  }
-  const lineH = (Y1 - Y0) / lines;
+  // W × H is the text area (the composition minus its margin); positions are relative to
+  // it. `lines` rows share the height evenly; the pitch is LEADING x-heights, which sets the size.
+  const X0 = 0, X1 = W, Y0 = 0;
+  const lineH = H / lines;
   const size = (lineH / LEADING) * (vf.upem / vf.xh);
   const k = size / vf.upem, n = CHARS.length, T = TEXT_IDX.length;
   // ignored characters keep the plain weight for their tone and pass debts straight on
@@ -591,9 +587,34 @@ function layout(vf, field, W, H, lines) {
     if (DEBUG) dbg.lost += Math.abs(carry);
   }
   if (DEBUG) console.log(`ink ${(dbg.ink / dbg.area).toFixed(3)} wanted ${(dbg.want / dbg.area).toFixed(3)} lost at line ends ${(dbg.lost / dbg.area).toFixed(4)}`);
-  // what an export shows: the text area plus the margin around it (with fit, the image's shape)
-  const bounds = { x: X0 - margin, y: Y0 - margin, w: X1 - X0 + 2 * margin, h: Y1 - Y0 + 2 * margin };
-  return { xs, ys, keys, k, bounds };
+  return { xs, ys, keys, k };
+}
+
+// The composition is laid out once, in export pixels: `exportH` tall with `margin` all
+// round. With an image in fit mode its width follows the image (the text area has the
+// image's proportions); otherwise it follows the screen's proportions. The screen shows
+// that composition scaled to fit, so what you see is exactly what gets exported, the
+// same on every device.
+function composition() {
+  const He = state.exportH, m = Math.min(state.margin, He * 0.4), Ht = He - 2 * m;
+  const W = window.innerWidth, H = window.innerHeight, img = state.mode === "image" && state.image;
+  const Wt = img && state.fit === "fit" ? (Ht * img.naturalWidth) / img.naturalHeight : (He * W) / H - 2 * m;
+  return { We: Wt + 2 * m, He, m, Wt: Math.max(1, Wt), Ht };
+}
+
+// Draw a layout: s = screen pixels per composition pixel, (ox, oy) = where the text area starts.
+function drawLayout(cx, lay, vf, s0, ox, oy) {
+  const { xs, ys, keys, k } = lay, s = k * s0, n = CHARS.length, pad = 0.6 / s;
+  for (let j = 0; j < keys.length; j++) {
+    const key = keys[j], p = vf.paths[key];
+    if (!p) continue;
+    cx.setTransform(s, 0, 0, -s, ox + xs[j] * s0, oy + ys[j] * s0);
+    const L = (key / n) | 0, ci = key % n, b = vf.bleed(L), box = b > 0 && vf.box[ci];
+    if (!box) cx.fill(p);
+    else if (b >= 1) cx.fillRect(box.x0 - pad, box.bot, box.x1 - box.x0 + 2 * pad, box.top - box.bot);
+    else drawBleed(cx, p, box, vf.radius(L, ci), pad);
+  }
+  cx.setTransform(1, 0, 0, 1, 0, 0);
 }
 
 function render() {
@@ -604,35 +625,27 @@ function render() {
   if (canvas.width !== Math.round(W * dpr) || canvas.height !== Math.round(H * dpr)) {
     canvas.width = Math.round(W * dpr); canvas.height = Math.round(H * dpr);
   }
-  const fieldKey = [state.mode, W, H, state.seed, state.image && state.image.src, state.equalise, state.fit].join("|");
-  if (fieldKey !== state.fieldKey) { state.field = makeField(state.mode, W, H); state.fieldKey = fieldKey; }
+  const c = composition();
+  const fieldKey = [state.mode, c.Wt.toFixed(1), c.Ht.toFixed(1), state.seed, state.image && state.image.src, state.equalise, state.fit].join("|");
+  if (fieldKey !== state.fieldKey) { state.field = makeField(state.mode, c.Wt, c.Ht); state.fieldKey = fieldKey; }
 
   const t0 = performance.now();
   // White on black: the letters now carry the light, so a pixel's darkness d asks for
   // 1 − d of white ink. The picture keeps its tones; only the ink flips.
   const base = state.field;
-  const field = state.invert ? Object.assign((x, y) => 1000 - base(x, y), { rect: base.rect }) : base;
-  const { xs, ys, keys, k, bounds } = layout(vf, field, W, H, state.lines);
-  const missing = [...new Set(keys.filter((key) => vf.paths[key] === undefined))].sort((a, b) => a - b);
+  const field = state.invert ? (x, y) => 1000 - base(x, y) : base;
+  const lay = layout(vf, field, c.Wt, c.Ht, state.lines);
+  const missing = [...new Set(lay.keys.filter((key) => vf.paths[key] === undefined))].sort((a, b) => a - b);
   vf.ensurePaths(missing);
 
-  ctx.setTransform(1, 0, 0, 1, 0, 0);
   const [paper, ink] = state.invert ? ["#000", "#fff"] : ["#fff", "#000"];
+  state.last = { vf, lay, c, paper, ink };
+  const S = Math.min(W / c.We, H / c.He), ox = (W - c.We * S) / 2, oy = (H - c.He * S) / 2;
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
   ctx.fillStyle = paper; ctx.fillRect(0, 0, canvas.width, canvas.height);
   ctx.fillStyle = ink; ctx.strokeStyle = ink;
-  state.last = { vf, xs, ys, keys, k, bounds, dpr, paper, ink };
-  const s = k * dpr, n = CHARS.length, pad = 0.6 / s;
-  for (let j = 0; j < keys.length; j++) {
-    const key = keys[j], p = vf.paths[key];
-    if (!p) continue;
-    ctx.setTransform(s, 0, 0, -s, xs[j] * dpr, ys[j] * dpr);
-    const L = (key / n) | 0, ci = key % n, b = vf.bleed(L), box = b > 0 && vf.box[ci];
-    if (!box) ctx.fill(p);
-    else if (b >= 1) ctx.fillRect(box.x0 - pad, box.bot, box.x1 - box.x0 + 2 * pad, box.top - box.bot);
-    else drawBleed(ctx, p, box, vf.radius(L, ci), pad);
-  }
-  ctx.setTransform(1, 0, 0, 1, 0, 0);
-  if (params.has("debug")) console.log(`${keys.length} letters, ${missing.length} new paths, ${(performance.now() - t0).toFixed(0)} ms`);
+  drawLayout(ctx, lay, vf, S * dpr, (ox + c.m * S) * dpr, (oy + c.m * S) * dpr);
+  if (params.has("debug")) console.log(`${lay.keys.length} letters, ${missing.length} new paths, ${(performance.now() - t0).toFixed(0)} ms`);
 }
 
 // ---------- export ----------
@@ -654,14 +667,14 @@ function download(blob, ext) {
 function exportSVG() {
   const r = state.last;
   if (!r) return;
-  const { vf, xs, ys, keys, k, bounds: B, paper, ink } = r, n = CHARS.length;
+  const { vf, lay: { xs, ys, keys, k }, c, paper, ink } = r, n = CHARS.length;
   const out = [];
   const num = (v) => +v.toFixed(2);
   const place = (d, x, y) => { // font-unit path data → screen, y flipped
     let odd = false;
     for (const t of d.match(/[MLQCZ]|-?\d*\.?\d+(?:e[-+]?\d+)?/gi)) {
       if (t >= "A") { out.push(t); continue; }
-      out.push(num(odd ? y - k * t - B.y : x + k * t - B.x)); // relative to the export area
+      out.push(num(odd ? c.m + y - k * t : c.m + x + k * t)); // text area sits inside the margin
       odd = !odd;
     }
   };
@@ -679,8 +692,8 @@ function exportSVG() {
   }
   const d = out.join(" ").replace(/ ?([MLQCZ]) ?/g, "$1");
   const svg = [
-    `<svg xmlns="http://www.w3.org/2000/svg" width="${num(B.w)}" height="${num(B.h)}" viewBox="0 0 ${num(B.w)} ${num(B.h)}">`,
-    `<rect width="${num(B.w)}" height="${num(B.h)}" fill="${paper}"/>`,
+    `<svg xmlns="http://www.w3.org/2000/svg" width="${num(c.We)}" height="${num(c.He)}" viewBox="0 0 ${num(c.We)} ${num(c.He)}">`,
+    `<rect width="${num(c.We)}" height="${num(c.He)}" fill="${paper}"/>`,
     `<path fill="${ink}" fill-rule="nonzero" d="${d}"/>`,
     `</svg>`,
   ].join("\n");
@@ -741,13 +754,17 @@ function simplify(pts, tol) { // Ramer–Douglas–Peucker on a closed loop
   return pts.filter((_, i) => keep[i]);
 }
 
-function exportPNG() { // the same area as the SVG, at screen resolution
+function exportPNG() { // drawn afresh at the export size, so it doesn't depend on the screen
   const r = state.last;
   if (!r) return;
-  const { bounds: B, dpr } = r, c = document.createElement("canvas");
-  c.width = Math.round(B.w * dpr); c.height = Math.round(B.h * dpr);
-  c.getContext("2d").drawImage(canvas, Math.round(B.x * dpr), Math.round(B.y * dpr), c.width, c.height, 0, 0, c.width, c.height);
-  c.toBlob((b) => b && download(b, "png"), "image/png");
+  const { vf, lay, c, paper, ink } = r, cv = document.createElement("canvas");
+  cv.width = Math.round(c.We); cv.height = Math.round(c.He);
+  const cx = cv.getContext("2d");
+  if (!cx) return setStatus("this export is too large for the browser");
+  cx.fillStyle = paper; cx.fillRect(0, 0, cv.width, cv.height);
+  cx.fillStyle = ink; cx.strokeStyle = ink;
+  drawLayout(cx, lay, vf, 1, c.m, c.m);
+  cv.toBlob((b) => (b ? download(b, "png") : setStatus("this export is too large for the browser")), "image/png");
 }
 
 let queued = false;
@@ -862,6 +879,22 @@ async function selectFont(id) {
 $("eq").checked = state.equalise;
 $("export-svg").addEventListener("click", exportSVG);
 $("export-png").addEventListener("click", exportPNG);
+// advanced: export height and margin, in export pixels
+const adv = [...document.querySelectorAll(".adv")];
+$("adv-toggle").addEventListener("click", () => {
+  const open = adv[0].hidden;
+  for (const el of adv) el.hidden = !open;
+  $("adv-toggle").textContent = open ? "advanced ▾" : "advanced ▸";
+  $("adv-toggle").setAttribute("aria-expanded", String(open));
+});
+for (const [id, key, lo, hi] of [["exp-h", "exportH", 100, 20000], ["exp-m", "margin", 0, 5000]]) {
+  const el = $(id);
+  el.value = state[key];
+  el.addEventListener("change", () => {
+    const v = Math.round(Math.min(hi, Math.max(lo, +el.value || 0)));
+    el.value = v; state[key] = v; store.set(key, v); schedule();
+  });
+}
 for (const [id, key] of [["ign-space", "ignoreSpaces"], ["ign-punct", "ignorePunct"], ["invert", "invert"]]) {
   $(id).checked = state[key];
   $(id).addEventListener("change", (e) => { state[key] = e.target.checked; store.set(key, state[key] ? "1" : "0"); idleStatus(); schedule(); });

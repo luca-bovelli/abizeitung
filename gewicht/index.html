@@ -60,6 +60,10 @@
   .seg button + button { border-left: 1px solid var(--line); }
   .seg button[aria-checked="true"] { background: var(--ink); color: var(--paper); }
   .seg button:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+  .link { justify-self: start; font: inherit; color: var(--ink); background: none; border: 0; padding: 0; cursor: pointer; opacity: .6; }
+  .link:hover, .link[aria-expanded="true"] { opacity: 1; }
+  .unit { display: flex; gap: 6px; align-items: center; }
+  #panel .unit input { width: 7em; border: 1px solid var(--line); border-radius: 0; background: var(--paper); padding: 2px 4px; -moz-appearance: textfield; }
   #file { position: fixed; left: 0; top: 0; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
   #panel [hidden] { display: none; }
   #panel input[type=range] { accent-color: var(--ink); margin: 0; }
@@ -87,6 +91,16 @@
     <option value="white">white · 0</option>
     <option value="black">black · 1000</option>
   </select>
+  <span class="img-only" hidden>image</span>
+  <div class="img-only img" hidden>
+    <label for="file" class="btn">choose…</label>
+    <label class="eq"><input id="eq" type="checkbox"> equalise</label>
+  </div>
+  <span class="img-only" id="fit-label" hidden>scale</span>
+  <div class="img-only seg" id="fit" role="radiogroup" aria-labelledby="fit-label" hidden>
+    <button type="button" role="radio" value="fit" title="as large as possible, all of it visible">fit</button>
+    <button type="button" role="radio" value="fill" title="as small as possible, no gaps">fill</button>
+  </div>
   <span>ignore</span>
   <div class="checks">
     <label class="eq"><input id="ign-space" type="checkbox"> spaces</label>
@@ -99,16 +113,12 @@
     <button type="button" class="btn" id="export-svg">svg</button>
     <button type="button" class="btn" id="export-png">png</button>
   </div>
-  <span class="img-only" hidden>image</span>
-  <div class="img-only img" hidden>
-    <label for="file" class="btn">choose…</label>
-    <label class="eq"><input id="eq" type="checkbox"> equalise</label>
-  </div>
-  <span class="img-only" id="fit-label" hidden>scale</span>
-  <div class="img-only seg" id="fit" role="radiogroup" aria-labelledby="fit-label" hidden>
-    <button type="button" role="radio" value="fit" title="as large as possible, all of it visible">fit</button>
-    <button type="button" role="radio" value="fill" title="as small as possible, no gaps">fill</button>
-  </div>
+  <span></span>
+  <button type="button" id="adv-toggle" class="link" aria-expanded="false">advanced ▸</button>
+  <label for="exp-h" class="adv" hidden>height</label>
+  <div class="adv unit" hidden><input id="exp-h" type="number" min="100" max="20000" step="10" inputmode="numeric"> px</div>
+  <label for="exp-m" class="adv" hidden>margin</label>
+  <div class="adv unit" hidden><input id="exp-m" type="number" min="0" max="5000" step="1" inputmode="numeric"> px</div>
   <div id="status"></div>
 </div>
 <!-- not display:none: iOS Safari only opens file inputs that are rendered -->
