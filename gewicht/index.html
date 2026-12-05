@@ -64,6 +64,13 @@
   .link:hover, .link[aria-expanded="true"] { opacity: 1; }
   .unit { display: flex; gap: 6px; align-items: center; }
   #panel .unit input { width: 7em; border: 1px solid var(--line); border-radius: 0; background: var(--paper); padding: 2px 4px; -moz-appearance: textfield; }
+  #panel input[type=color] {
+    width: 22px; height: 22px; padding: 0; border: 1px solid var(--line); border-radius: 0;
+    background: none; cursor: pointer; -webkit-appearance: none; appearance: none;
+  }
+  #panel input[type=color]::-webkit-color-swatch-wrapper { padding: 0; }
+  #panel input[type=color]::-webkit-color-swatch { border: 0; border-radius: 0; }
+  #panel input[type=color]::-moz-color-swatch { border: 0; border-radius: 0; }
   #file { position: fixed; left: 0; top: 0; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
   #panel [hidden] { display: none; }
   #panel input[type=range] { accent-color: var(--ink); margin: 0; }
@@ -107,7 +114,11 @@
     <label class="eq"><input id="ign-punct" type="checkbox"> punctuation</label>
   </div>
   <span>colour</span>
-  <label class="eq"><input id="invert" type="checkbox"> white on black</label>
+  <div class="checks">
+    <label class="eq"><input id="ink" type="color" value="#000000"> ink</label>
+    <label class="eq"><input id="paper" type="color" value="#ffffff"> paper</label>
+    <button type="button" class="btn" id="swap" title="swap ink and paper" aria-label="swap ink and paper">⇄</button>
+  </div>
   <span>export</span>
   <div class="checks">
     <button type="button" class="btn" id="export-svg">svg</button>

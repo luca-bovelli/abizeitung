@@ -480,7 +480,9 @@ const state = {
   equalise: store.get("equalise") === "1",
   ignoreSpaces: store.get("ignoreSpaces") === "1",
   ignorePunct: store.get("ignorePunct") === "1",
-  invert: store.get("invert") === "1",
+  // colours; the old "white on black" setting carries over
+  ink: /^#[0-9a-f]{6}$/i.test(store.get("ink") || "") ? store.get("ink") : store.get("invert") === "1" ? "#ffffff" : "#000000",
+  paper: /^#[0-9a-f]{6}$/i.test(store.get("paper") || "") ? store.get("paper") : store.get("invert") === "1" ? "#000000" : "#ffffff",
   exportH: Math.min(20000, Math.max(100, +(store.get("exportH") ?? 2000) || 2000)),
   margin: Math.min(5000, Math.max(0, +(store.get("margin") ?? 40) || 0)),
   last: null, // the last layout drawn, for export
@@ -590,6 +592,14 @@ function layout(vf, field, W, H, lines) {
   return { xs, ys, keys, k };
 }
 
+// Relative luminance of a #rrggbb colour (linear light, 0..1).
+function luminance(hex) {
+  const v = [1, 3, 5].map((i) => SRGB_LIN[parseInt(hex.slice(i, i + 2), 16)]);
+  return 0.2126 * v[0] + 0.7152 * v[1] + 0.0722 * v[2];
+}
+// Is the ink lighter than the paper? Then the letters carry light, not darkness.
+const inverted = () => luminance(state.ink) > luminance(state.paper);
+
 // The composition is laid out once, in export pixels: `exportH` tall with `margin` all
 // round. With an image in fit mode its width follows the image (the text area has the
 // image's proportions); otherwise it follows the screen's proportions. The screen shows
@@ -630,15 +640,15 @@ function render() {
   if (fieldKey !== state.fieldKey) { state.field = makeField(state.mode, c.Wt, c.Ht); state.fieldKey = fieldKey; }
 
   const t0 = performance.now();
-  // White on black: the letters now carry the light, so a pixel's darkness d asks for
+  // Light ink on dark paper: the letters now carry the light, so a pixel's darkness d asks for
   // 1 − d of white ink. The picture keeps its tones; only the ink flips.
   const base = state.field;
-  const field = state.invert ? (x, y) => 1000 - base(x, y) : base;
+  const field = inverted() ? (x, y) => 1000 - base(x, y) : base;
   const lay = layout(vf, field, c.Wt, c.Ht, state.lines);
   const missing = [...new Set(lay.keys.filter((key) => vf.paths[key] === undefined))].sort((a, b) => a - b);
   vf.ensurePaths(missing);
 
-  const [paper, ink] = state.invert ? ["#000", "#fff"] : ["#fff", "#000"];
+  const { paper, ink } = state;
   state.last = { vf, lay, c, paper, ink };
   const S = Math.min(W / c.We, H / c.He), ox = (W - c.We * S) / 2, oy = (H - c.He * S) / 2;
   ctx.setTransform(1, 0, 0, 1, 0, 0);
@@ -651,7 +661,7 @@ function render() {
 // ---------- export ----------
 
 function download(blob, ext) {
-  const name = `gewicht-${state.font}-${state.mode}-${state.lines}lines${state.invert ? "-inverted" : ""}.${ext}`;
+  const name = `gewicht-${state.font}-${state.mode}-${state.lines}lines${inverted() ? "-inverted" : ""}.${ext}`;
   const a = document.createElement("a");
   a.href = URL.createObjectURL(blob); a.download = name;
   document.body.append(a); a.click(); a.remove();
@@ -895,7 +905,16 @@ for (const [id, key, lo, hi] of [["exp-h", "exportH", 100, 20000], ["exp-m", "ma
     el.value = v; state[key] = v; store.set(key, v); schedule();
   });
 }
-for (const [id, key] of [["ign-space", "ignoreSpaces"], ["ign-punct", "ignorePunct"], ["invert", "invert"]]) {
+for (const key of ["ink", "paper"]) {
+  $(key).value = state[key];
+  $(key).addEventListener("input", (e) => { state[key] = e.target.value; store.set(key, state[key]); schedule(); });
+}
+$("swap").addEventListener("click", () => {
+  [state.ink, state.paper] = [state.paper, state.ink];
+  for (const key of ["ink", "paper"]) { $(key).value = state[key]; store.set(key, state[key]); }
+  schedule();
+});
+for (const [id, key] of [["ign-space", "ignoreSpaces"], ["ign-punct", "ignorePunct"]]) {
   $(id).checked = state[key];
   $(id).addEventListener("change", (e) => { state[key] = e.target.checked; store.set(key, state[key] ? "1" : "0"); idleStatus(); schedule(); });
 }
