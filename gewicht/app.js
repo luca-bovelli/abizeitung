@@ -792,7 +792,7 @@ for (const f of FONTS) fontSel.add(new Option(f.name, f.id));
 fontSel.value = state.font;
 $("mode").value = state.mode;
 $("res").value = sliderFromLines(state.lines);
-const showRes = () => { $("resv").textContent = state.lines + " lines"; };
+const showRes = () => { $("resn").value = state.lines; };
 showRes();
 
 // Own dropdown instead of the browser's, so it looks the same everywhere. The hidden <select>
@@ -909,6 +909,13 @@ $("res").addEventListener("input", (e) => {
   if (l === state.lines) return;
   state.lines = l; store.set("lines", l); showRes(); schedule();
 });
+// or type the number of lines (Enter or leaving the field applies it)
+$("resn").addEventListener("change", (e) => {
+  const l = Math.round(Math.min(MAX_LINES, Math.max(MIN_LINES, +e.target.value || state.lines)));
+  state.lines = l; store.set("lines", l);
+  $("res").value = sliderFromLines(l); showRes(); schedule();
+});
+$("resn").addEventListener("keydown", (e) => { if (e.key === "Enter") e.target.blur(); });
 fontSel.addEventListener("change", (e) => selectFont(e.target.value));
 
 $("mode").addEventListener("change", (e) => {

@@ -67,8 +67,8 @@
   #file { position: fixed; left: 0; top: 0; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
   #panel [hidden] { display: none; }
   #panel input[type=range] { accent-color: var(--ink); margin: 0; }
-  .res { display: grid; grid-template-columns: 1fr 5.5em; gap: 6px; align-items: center; }
-  .res output { text-align: right; }
+  .res { display: grid; grid-template-columns: 1fr auto; gap: 8px; align-items: center; }
+  #panel #resn { width: 3.8em; text-align: right; }
   #status { grid-column: 1 / -1; min-height: 1.3em; opacity: .55; }
   @media (max-width: 420px) { #panel { left: 12px; right: 48px; grid-template-columns: auto 1fr; } }
 </style>
@@ -78,7 +78,7 @@
 <button id="toggle" type="button" aria-expanded="true" aria-controls="panel" title="menu">×</button>
 <div id="panel">
   <label for="res">resolution</label>
-  <div class="res"><input id="res" type="range" min="0" max="1000" value="420"><output id="resv"></output></div>
+  <div class="res"><input id="res" type="range" min="0" max="1000" value="420"><span class="unit"><input id="resn" type="number" min="3" max="200" step="1" inputmode="numeric" aria-label="lines"> lines</span></div>
   <label for="font">font</label>
   <select id="font"></select>
   <label for="mode">preview</label>
