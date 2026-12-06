@@ -57,17 +57,25 @@ const hex = (k, d) => (/^#[0-9a-f]{6}$/i.test(store.get(k) || "") ? store.get(k)
 const state = {
   words: store.get("words") ?? EXAMPLE,
   image: null, equalise: store.get("equalise") === "1",
-  top: num("top", 55, 15, 100), gamma: num("gamma", 100, 0, 150), lines: num("lines", 120, 30, 200),
-  variety: num("variety", 20, 0, 100), rot: num("rot", 15, 0, 100),
+  top: num("top3", 9, 1, 20), gamma: num("gamma", 100, 20, 300), lines: num("lines", 120, 30, 200),
+  freedom: num("freedom", 20, 0, 50), spread: num("spread3", 4.5, 1, 8), shrink: num("shrink2", 50, 30, 100), rot: num("rot2", 35, 0, 100),
   caseMode: ["typed", "mixed", "upper", "lower"].includes(store.get("case")) ? store.get("case") : "mixed",
   ink: hex("ink", "#000000"), paper: hex("paper", "#ffffff"),
   exportH: num("exportH", 2000, 100, 20000), margin: num("margin", 40, 0, 5000),
-  blur: num("blur", 60, 10, 150), tol: num("tol", 4, 1, 60), spacing: num("spacing", 1.5, 0, 20), refine: num("refine", 8, 0, 60),
+  blur: num("blur3", 36, 10, 150), tol: num("tol", 4, 1, 60), spacing: num("spacing5", 1.4, 0, 20), refine: num("refine", 4, 0, 60),
   gapFill: store.get("gapFill") !== "0",
+  view: store.get("view") === "importance" ? "importance" : "text",
   seed: 1, font: null, cloud: null, run: 0,
 };
 const params = new URLSearchParams(location.search);
 if (params.has("seed")) state.seed = +params.get("seed") || 1;
+if (params.has("eq")) state.equalise = params.get("eq") === "1";
+if (params.has("lines")) state.lines = Math.min(200, Math.max(30, +params.get("lines")));
+if (params.has("blur")) state.blur = Math.min(150, Math.max(10, +params.get("blur")));
+if (params.has("top")) state.top = Math.min(20, Math.max(1, +params.get("top")));
+if (params.has("spread")) state.spread = Math.min(8, Math.max(1, +params.get("spread")));
+if (params.has("rot")) state.rot = Math.min(100, Math.max(0, +params.get("rot")));
+if (params.has("case")) state.caseMode = params.get("case");
 
 // ---------- words ----------
 function parseWords(text) {
@@ -75,7 +83,7 @@ function parseWords(text) {
   for (const raw of text.split(/\r?\n/)) {
     const line = raw.trim();
     if (!line || line.startsWith("#")) continue;
-    const m = line.match(/^(.*?)\s*[;\t]\s*(\d+(?:[.,]\d+)?)\s*$/);
+    const m = line.match(/^(.*?)\s*[;:\t]\s*(\d+(?:[.,]\d+)?)\s*$/);
     if (m && m[1]) items.push({ text: m[1], imp: parseFloat(m[2].replace(",", ".")) });
     else fillers.push(line);
   }
@@ -128,7 +136,7 @@ function darkness(Wg, Hg) {
 const canvas = $("c"), ctx = canvas.getContext("2d");
 const status = $("status"), bar = $("bar");
 const setStatus = (t) => { status.textContent = t; };
-const STAGES = { placing: "placing words", rows: "filling rows", columns: "filling columns", gaps: "filling gaps", weights: "choosing weights", refining: "swapping words" };
+const STAGES = { packing: "pushing together", placing: "placing words", rows: "filling rows", columns: "filling columns", gaps: "filling gaps", weights: "choosing weights", refining: "swapping words" };
 
 let timer = 0;
 function restart(delay = 250) { clearTimeout(timer); timer = setTimeout(start, delay); }
@@ -138,9 +146,11 @@ async function start() {
   if (!items.length && !fillers.length) { setStatus("add some words"); return; }
   const Wg = Math.ceil(c.Wt / GRID), Hg = Math.ceil(c.Ht / GRID);
   const P = {
-    lines: state.lines, topSpan: state.top / 100, gamma: state.gamma / 100, variety: state.variety / 100, rot: state.rot / 100,
+    lines: state.lines, topRatio: state.top, gamma: state.gamma / 100, freedom: state.freedom / 100, spread: state.spread, shrink: state.shrink / 100, rot: state.rot / 100,
     caseMode: state.caseMode, blur: state.blur / 100, tol: state.tol / 100, spacing: state.spacing / 100,
+    sharp: +(params.get("sharp") ?? 0.24), midGamma: +(params.get("mg") ?? 0.88), midGammaInv: +(params.get("mgi") ?? 1.0),
     refineMs: state.refine * 1000, gapFill: state.gapFill, range: 2.5, inverted: inverted(), presmooth: +(params.get("ps") ?? 0.35),
+    impTol: +(params.get("it") ?? 1),
   };
   let lastDraw = 0;
   const cloud = new Cloud({
@@ -151,6 +161,14 @@ async function start() {
       if (performance.now() - lastDraw > 700 && cloud.words.length) { draw(); lastDraw = performance.now(); }
     },
     onLayout: () => draw(),
+    // ?snaps: a picture after every stage, for looking at how the layout is built
+    onStage: params.has("snaps") ? (k) => {
+      const cv = document.createElement("canvas"), sc = 900 / Math.max(c.Wt, c.Ht);
+      cv.width = Math.round(c.Wt * sc); cv.height = Math.round(c.Ht * sc);
+      const x = cv.getContext("2d"); x.fillStyle = state.paper; x.fillRect(0, 0, cv.width, cv.height); x.fillStyle = state.ink;
+      cloud.draw(x, sc, 0, 0);
+      (window.snaps = window.snaps || []).push([k, cloud.words.length, Math.round(100 * (1 - cloud.occ.fillRatio())), cv.toDataURL()]);
+    } : null,
   });
   state.cloud = cloud;
   const t0 = performance.now();
@@ -160,7 +178,8 @@ async function start() {
   draw();
   const letters = cloud.words.reduce((n, w) => n + w.letters.length, 0);
   const better = cloud.loss0 > 0 ? Math.round(100 * (1 - cloud.loss2 / cloud.loss0)) : 0;
-  setStatus(`${cloud.words.length} words · ${letters} letters · weights cut the error by ${better} % · ${((performance.now() - t0) / 1000).toFixed(0)} s · click the picture to reshuffle`);
+  const snrTxt = cloud.snr ? ` · ${cloud.snr.db.toFixed(1)} dB SNR` : "";
+  setStatus(`${cloud.words.length} words · ${letters} letters · ${Math.round(100 * cloud.gapShare)} % gaps${snrTxt} · ${((performance.now() - t0) / 1000).toFixed(0)} s · click the picture to reshuffle`);
   if (params.has("debug")) { window.cloud = cloud; console.log("loss", cloud.loss0, cloud.loss1, cloud.loss2, cloud.refineStats, "fill", cloud.fillRatio, "packed", cloud.packed, "grown", cloud.grown, JSON.stringify(cloud.times)); }
 }
 
@@ -172,8 +191,24 @@ function draw() {
   ctx.fillStyle = state.paper; ctx.fillRect(0, 0, canvas.width, canvas.height);
   if (!cloud) return;
   const c = composition(), S = Math.min(W / c.We, H / c.He), ox = (W - c.We * S) / 2, oy = (H - c.He * S) / 2;
-  ctx.fillStyle = state.ink;
-  cloud.draw(ctx, c.s * S * dpr, (ox + c.m * S) * dpr, (oy + c.m * S) * dpr);
+  ctx.fillStyle = state.ink; ctx.strokeStyle = state.ink;
+  if (state.view === "importance" && cloud.imp) drawImportance(cloud, c.s * S * dpr, (ox + c.m * S) * dpr, (oy + c.m * S) * dpr);
+  else cloud.draw(ctx, c.s * S * dpr, (ox + c.m * S) * dpr, (oy + c.m * S) * dpr);
+}
+// the importance weight as ink (log scale): dark = removed last = matters most
+function drawImportance(cloud, s, ox, oy) {
+  const key = cloud.rank;
+  if (drawImportance.key !== key || drawImportance.ink !== state.ink) {
+    const w = cloud.rankW, h = cloud.rankH, cv = document.createElement("canvas"); cv.width = w; cv.height = h;
+    const x = cv.getContext("2d"), im = x.createImageData(w, h), rgb = [1, 3, 5].map((i) => parseInt(state.ink.slice(i, i + 2), 16));
+    let mx = 0; for (const v of cloud.impW) mx = Math.max(mx, v);
+    const L = Math.log1p(mx); // log scale, or only a handful of top pixels would show
+    for (let i = 0; i < w * h; i++) { im.data.set(rgb, i * 4); im.data[i * 4 + 3] = Math.round((255 * Math.log1p(cloud.impW[i])) / L); }
+    x.putImageData(im, 0, 0);
+    Object.assign(drawImportance, { key, ink: state.ink, cv });
+  }
+  ctx.imageSmoothingEnabled = true;
+  ctx.drawImage(drawImportance.cv, ox, oy, cloud.Wt * s, cloud.Ht * s);
 }
 
 // ---------- export ----------
@@ -201,27 +236,29 @@ function exportPNG() {
   const cx = cv.getContext("2d");
   if (!cx) return setStatus("this export is too large for the browser");
   cx.fillStyle = state.paper; cx.fillRect(0, 0, cv.width, cv.height);
-  cx.fillStyle = state.ink;
+  cx.fillStyle = state.ink; cx.strokeStyle = state.ink;
   cloud.draw(cx, c.s, c.m, c.m);
   cv.toBlob((b) => (b ? download(b, "png") : setStatus("this export is too large for the browser")), "image/png");
 }
 
 // ---------- ui ----------
 const sliders = [
-  ["top", "top", (v) => `${v} %`], ["gamma", "gamma", (v) => (v / 100).toFixed(2)], ["lines", "lines", (v) => `${v}`],
-  ["variety", "variety", (v) => `${v} %`], ["rot", "rot", (v) => `${v} %`], ["blur", "blur", (v) => (v / 100).toFixed(2)],
-  ["tol", "tol", (v) => (v / 100).toFixed(2)], ["spacing", "spacing", (v) => (v / 100).toFixed(2)], ["refine", "refine", (v) => `${v} s`],
+  ["top", "top", (v) => `${v}×`, "top3"], ["gamma", "gamma", (v) => (v / 100).toFixed(2)], ["lines", "lines", (v) => `${v}`],
+  ["freedom", "freedom", (v) => `± ${v} %`], ["spread", "spread", (v) => `${v}×`, "spread3"], ["shrink", "shrink", (v) => `${v} %`, "shrink2"], ["rot", "rot", (v) => `${v} %`, "rot2"], ["blur", "blur", (v) => (v / 100).toFixed(2), "blur3"],
+  ["tol", "tol", (v) => (v / 100).toFixed(2)], ["spacing", "spacing", (v) => (v / 100).toFixed(2), "spacing5"], ["refine", "refine", (v) => `${v} s`],
 ];
-for (const [id, key, fmt] of sliders) {
+for (const [id, key, fmt, sk = key] of sliders) {
   const el = $(id), out = el.parentElement.querySelector("output");
   el.value = state[key]; out.textContent = fmt(state[key]);
-  el.addEventListener("input", () => { state[key] = +el.value; out.textContent = fmt(state[key]); store.set(key, state[key]); restart(400); });
+  el.addEventListener("input", () => { state[key] = +el.value; out.textContent = fmt(state[key]); store.set(sk, state[key]); restart(400); });
 }
-$("lines").title = "smallest text: lines over the picture's height";
-$("top").title = "the most important item's length, as a share of the picture's long side";
-$("gamma").title = "size ∝ importance^this (1 = proportional, 0 = all featured items equal)";
-$("variety").title = "how much of the free space each in-between size takes";
-$("rot").title = "share of filler turned by ±90°";
+$("lines").title = "smallest size (items without a number): lines over the picture's height";
+$("top").title = "size of the highest number, as a multiple of the smallest size (no number)";
+$("gamma").title = "how sizes follow the numbers: 1 = linear, higher = small numbers stay closer to the smallest size";
+$("spread").title = "how much bigger than the smallest an item without a number may get where the picture is calm";
+$("shrink").title = "how small, relative to the smallest size, words may get to fill gaps";
+$("freedom").title = "how far any size may be nudged from what its number says";
+$("rot").title = "how readily words turn by ±90°";
 $("blur").title = "how blurred the picture is judged (in line pitches): higher = viewed from further away";
 $("tol").title = "how smooth the image must be under big letters";
 
@@ -229,6 +266,10 @@ const caseBtns = [...$("case").querySelectorAll("button")];
 const syncCase = () => caseBtns.forEach((b) => b.setAttribute("aria-checked", String(b.value === state.caseMode)));
 caseBtns.forEach((b) => b.addEventListener("click", () => { state.caseMode = b.value; store.set("case", b.value); syncCase(); restart(0); }));
 syncCase();
+const viewBtns = [...$("view").querySelectorAll("button")];
+const syncView = () => viewBtns.forEach((b) => b.setAttribute("aria-checked", String(b.value === state.view)));
+viewBtns.forEach((b) => b.addEventListener("click", () => { state.view = b.value; store.set("view", b.value); syncView(); draw(); }));
+syncView();
 
 $("eq").checked = state.equalise;
 $("eq").addEventListener("change", (e) => { state.equalise = e.target.checked; store.set("equalise", e.target.checked ? "1" : "0"); restart(0); });
@@ -305,5 +346,5 @@ setStatus("loading Anybody…");
 fetch("../fonts/anybody.ttf").then((r) => r.arrayBuffer()).then((b) => {
   state.font = new Font(b);
   if (params.has("debug")) window.wolke = state;
-  start();
+  if (!params.has("noauto")) start();
 }).catch((e) => { setStatus("could not load the font"); console.error(e); });

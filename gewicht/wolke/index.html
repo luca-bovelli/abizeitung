@@ -72,14 +72,18 @@
     <label for="file" class="btn">choose…</label>
     <label class="eq"><input id="eq" type="checkbox"> equalise</label>
   </div>
-  <label for="top">largest</label>
-  <div class="row"><input id="top" type="range" min="15" max="100" step="1"><output for="top"></output></div>
-  <label for="gamma">hierarchy</label>
-  <div class="row"><input id="gamma" type="range" min="0" max="150" step="1"><output for="gamma"></output></div>
-  <label for="lines">detail</label>
+  <label for="lines">smallest</label>
   <div class="row"><input id="lines" type="range" min="30" max="200" step="1"><output for="lines"></output></div>
-  <label for="variety">variety</label>
-  <div class="row"><input id="variety" type="range" min="0" max="100" step="1"><output for="variety"></output></div>
+  <label for="top">largest</label>
+  <div class="row"><input id="top" type="range" min="1" max="20" step="0.5"><output for="top"></output></div>
+  <label for="gamma">hierarchy</label>
+  <div class="row"><input id="gamma" type="range" min="20" max="300" step="5"><output for="gamma"></output></div>
+  <label for="spread">spread</label>
+  <div class="row"><input id="spread" type="range" min="1" max="8" step="0.25"><output for="spread"></output></div>
+  <label for="shrink">shrink</label>
+  <div class="row"><input id="shrink" type="range" min="30" max="100" step="5"><output for="shrink"></output></div>
+  <label for="freedom">freedom</label>
+  <div class="row"><input id="freedom" type="range" min="0" max="50" step="1"><output for="freedom"></output></div>
   <label for="rot">turned</label>
   <div class="row"><input id="rot" type="range" min="0" max="100" step="1"><output for="rot"></output></div>
   <span id="case-label">case</span>
@@ -111,16 +115,21 @@
   <label for="tol" class="adv" hidden>smoothness</label>
   <div class="adv row" hidden><input id="tol" type="range" min="1" max="60" step="1"><output for="tol"></output></div>
   <label for="spacing" class="adv" hidden>spacing</label>
-  <div class="adv row" hidden><input id="spacing" type="range" min="0" max="20" step="0.5"><output for="spacing"></output></div>
+  <div class="adv row" hidden><input id="spacing" type="range" min="0" max="20" step="0.2"><output for="spacing"></output></div>
   <label for="refine" class="adv" hidden>refine</label>
   <div class="adv row" hidden><input id="refine" type="range" min="0" max="60" step="1"><output for="refine"></output></div>
+  <span class="adv" id="view-label" hidden>show</span>
+  <div class="adv seg" id="view" role="radiogroup" aria-labelledby="view-label" hidden>
+    <button type="button" role="radio" value="text">text</button>
+    <button type="button" role="radio" value="importance">importance</button>
+  </div>
   <span class="adv" hidden>gaps</span>
   <label class="adv eq" hidden><input id="gapfill" type="checkbox"> fill with smaller rows</label>
   <div id="bar"></div>
   <div id="status"></div>
 </div>
 <div id="words-dlg" hidden>
-  <p>One item per line. <b>text ; importance</b> makes it featured (size follows importance); lines without a number are filler and repeat as needed. An item is never split across lines.</p>
+  <p>One item per line, optionally <b>text ; number</b>. The size follows the number: no number is the smallest size, the highest number the largest, linear in between. Items without a number repeat as needed to fill the picture. An item is never split across lines.</p>
   <textarea id="words" spellcheck="false" aria-label="words"></textarea>
   <div class="checks"><button type="button" class="btn" id="words-ok">apply</button><button type="button" class="btn" id="words-cancel">cancel</button><button type="button" class="link" id="words-reset">reset to example</button></div>
 </div>
